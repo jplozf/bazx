@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bazx/version"
 	"fmt"
 	"strings"
 
@@ -45,7 +46,7 @@ func (h *HandheldComputer) handleInput(key string) {
 func (h *HandheldComputer) initDisplay() {
 	h.buffer[0] = "READY"
 	h.buffer[1] = "> RUN"
-	h.buffer[2] = "BaZX v1.0"
+	h.buffer[2] = "BaZX v" + version.GetBuildInfo()
 	h.buffer[3] = "3071 BYTES FREE"
 	h.buffer[4] = "█"
 	h.refreshScreen()

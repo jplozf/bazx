@@ -1,0 +1,13 @@
+#!/bin/bash
+
+# Ensure we are in the correct directory
+cd "$(dirname "$0")"
+
+# Get the number of commits
+commit_count=$(git rev-list --count HEAD)
+
+# Get the short commit hash
+short_commit_hash=$(git rev-parse --short HEAD)
+
+# Build the application with version information
+go build -ldflags="-X version.GitCommitCount=$commit_count -X version.GitShortCommitHash=$short_commit_hash" .
