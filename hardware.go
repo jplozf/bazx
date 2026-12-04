@@ -105,19 +105,23 @@ func makeCells(text string, cursorCol int) []widget.TextGridCell {
 }
 
 // refreshLocked redraws the 5 LCD rows (h.mu must be held):
-// rows 0-3 = output (scrollable), row 4 = prompt + input line with cursor
+// rows 0-3 = output (scrollable), row 4 = prompt + input line with cursor.
+// The rows are computed here, then applied in the Fyne UI thread (fyne.Do),
+// because the BASIC runs in its own goroutine.
 func (h *HandheldComputer) refreshLocked() {
 	if h.screenText == nil {
 		return
 	}
 	outRows := displayRows - 1
+	rows := make([]widget.TextGridRow, displayRows)
+
 	end := len(h.history) - h.scroll
 	for r := 0; r < outRows; r++ {
 		line := ""
 		if idx := end - outRows + r; idx >= 0 && idx < len(h.history) {
 			line = h.history[idx]
 		}
-		h.screenText.SetRow(r, widget.TextGridRow{Cells: makeCells(line, -1)})
+		rows[r] = widget.TextGridRow{Cells: makeCells(line, -1)}
 	}
 
 	full := []rune(h.prompt + string(h.input))
@@ -130,8 +134,15 @@ func (h *HandheldComputer) refreshLocked() {
 	if h.shift {
 		cells[displayCols-1] = widget.TextGridCell{Rune: 'S', Style: cursorStyle}
 	}
-	h.screenText.SetRow(outRows, widget.TextGridRow{Cells: cells})
-	h.screenText.Refresh()
+	rows[outRows] = widget.TextGridRow{Cells: cells}
+
+	grid := h.screenText
+	fyne.Do(func() {
+		for r, row := range rows {
+			grid.SetRow(r, row)
+		}
+		grid.Refresh()
+	})
 }
 
 func (h *HandheldComputer) refreshScreen() {
