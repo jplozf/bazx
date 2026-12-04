@@ -10,4 +10,5 @@ commit_count=$(git rev-list --count HEAD)
 short_commit_hash=$(git rev-parse --short HEAD)
 
 # Build the application with version information
-go build -ldflags="-X version.GitCommitCount=$commit_count -X version.GitShortCommitHash=$short_commit_hash" .
+echo "Building application with commit count: ${commit_count} and short commit hash: ${short_commit_hash}"
+go build -ldflags="-X bazx/version.GitCommitCount=${commit_count} -X bazx/version.GitShortCommitHash=${short_commit_hash}" .

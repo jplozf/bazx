@@ -1,9 +1,13 @@
 package main
 
+// *********************************************************************************
+// IMPORTS
+// *********************************************************************************
 import (
 	"bazx/version"
-	"fmt"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -12,65 +16,373 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+// *********************************************************************************
+// CONSTANTS
+// *********************************************************************************
 const (
-	displayRows = 5
-	displayCols = 32
+	displayRows   = 5
+	displayCols   = 32
+	maxInputLen   = 128 // the input line scrolls horizontally on the LCD
+	maxHistory    = 500 // scrollback lines
+	maxCmdHistory = 50
+	defaultPrompt = "> "
 )
+
+// On-screen SHIFT layer (physical keyboard types these characters directly)
+var shiftMap = map[string]string{
+	"1": "!", "2": "\"", "7": "'", "8": "(", "9": ")",
+	",": "<", ".": ">", "=": "^", ";": "?", "/": "\\", "-": "_",
+}
+
+// Reverse video for the cursor cell
+var cursorStyle = &widget.CustomTextGridStyle{FGColor: ColorLCDGreen, BGColor: ColorLCDText}
+
+// *********************************************************************************
+// TYPES
+// *********************************************************************************
+type inputResult struct {
+	text  string
+	abort bool
+}
 
 type HandheldComputer struct {
 	window      fyne.Window
 	screenText  *widget.TextGrid
-	buffer      [5]string
-	inputLine   string
 	interpreter *Interpreter
+
+	mu      sync.Mutex // protects everything below (the BASIC runs in its own goroutine)
+	history []string   // wrapped output lines (scrollback)
+	scroll  int        // 0 = live, n = n lines back
+	input   []rune
+	cursor  int
+	prompt  string
+	shift   bool
+	busy    bool             // a BASIC command / program is running
+	inCh    chan inputResult // non-nil while INPUT (or -MORE-) waits for a line
+	cmdHist []string
+	cmdPos  int
 }
 
+// *********************************************************************************
+// Screen model
+// *********************************************************************************
+
+// wrapLine cuts a message into rows of displayCols characters
+func wrapLine(msg string) []string {
+	r := []rune(msg)
+	var out []string
+	for len(r) > displayCols {
+		out = append(out, string(r[:displayCols]))
+		r = r[displayCols:]
+	}
+	return append(out, string(r))
+}
+
+// pushLocked appends output to the scrollback (h.mu must be held)
+func (h *HandheldComputer) pushLocked(msg string) {
+	for _, seg := range strings.Split(msg, "\n") {
+		h.history = append(h.history, wrapLine(seg)...)
+	}
+	if over := len(h.history) - maxHistory; over > 0 {
+		h.history = h.history[over:]
+	}
+	h.scroll = 0
+}
+
+func makeCells(text string, cursorCol int) []widget.TextGridCell {
+	r := []rune(text)
+	cells := make([]widget.TextGridCell, displayCols)
+	for i := range cells {
+		cells[i].Rune = ' '
+		if i < len(r) {
+			cells[i].Rune = r[i]
+		}
+		if i == cursorCol {
+			cells[i].Style = cursorStyle
+		}
+	}
+	return cells
+}
+
+// refreshLocked redraws the 5 LCD rows (h.mu must be held):
+// rows 0-3 = output (scrollable), row 4 = prompt + input line with cursor
+func (h *HandheldComputer) refreshLocked() {
+	if h.screenText == nil {
+		return
+	}
+	outRows := displayRows - 1
+	end := len(h.history) - h.scroll
+	for r := 0; r < outRows; r++ {
+		line := ""
+		if idx := end - outRows + r; idx >= 0 && idx < len(h.history) {
+			line = h.history[idx]
+		}
+		h.screenText.SetRow(r, widget.TextGridRow{Cells: makeCells(line, -1)})
+	}
+
+	full := []rune(h.prompt + string(h.input))
+	cpos := utf8.RuneCountInString(h.prompt) + h.cursor
+	start := 0
+	if cpos >= displayCols { // horizontal scroll so the cursor stays visible
+		start = cpos - displayCols + 1
+	}
+	cells := makeCells(string(full[start:]), cpos-start)
+	if h.shift {
+		cells[displayCols-1] = widget.TextGridCell{Rune: 'S', Style: cursorStyle}
+	}
+	h.screenText.SetRow(outRows, widget.TextGridRow{Cells: cells})
+	h.screenText.Refresh()
+}
+
+func (h *HandheldComputer) refreshScreen() {
+	h.mu.Lock()
+	h.refreshLocked()
+	h.mu.Unlock()
+}
+
+// *********************************************************************************
+// initDisplay()
+// *********************************************************************************
+func (h *HandheldComputer) initDisplay() {
+	h.mu.Lock()
+	h.prompt = defaultPrompt
+	h.history = []string{APP_NAME + " v" + version.GetBuildInfo(), "READY"}
+	h.refreshLocked()
+	h.mu.Unlock()
+}
+
+// *********************************************************************************
+// PrintToScreen() : called by the interpreter, one call = one logical line
+// (long lines are wrapped on several LCD rows)
+// *********************************************************************************
+func (h *HandheldComputer) PrintToScreen(msg string) {
+	h.mu.Lock()
+	h.pushLocked(msg)
+	h.refreshLocked()
+	h.mu.Unlock()
+}
+
+// ClearScreen : BASIC "CLS"
+func (h *HandheldComputer) ClearScreen() {
+	h.mu.Lock()
+	h.history = nil
+	h.scroll = 0
+	h.refreshLocked()
+	h.mu.Unlock()
+}
+
+// *********************************************************************************
+// readInput() : blocking line input for the interpreter (INPUT, LIST -MORE-)
+// *********************************************************************************
+func (h *HandheldComputer) readInput(prompt string) (string, bool) {
+	ch := make(chan inputResult, 1)
+	h.mu.Lock()
+	if h.interpreter.brk.Load() {
+		h.mu.Unlock()
+		return "", false
+	}
+	h.inCh = ch
+	h.prompt = prompt
+	h.input, h.cursor = nil, 0
+	h.refreshLocked()
+	h.mu.Unlock()
+
+	res := <-ch
+	return res.text, !res.abort
+}
+
+// *********************************************************************************
+// handleInput() : on-screen keys and physical keyboard
+// *********************************************************************************
 func (h *HandheldComputer) handleInput(key string) {
 	switch key {
 	case "EXE":
 		h.handleEXE()
 		return
-	case "CLR":
-		if len(h.inputLine) > 0 {
-			h.inputLine = h.inputLine[:len(h.inputLine)-1]
+	case "RUN":
+		h.command("RUN")
+		return
+	case "PRO":
+		h.command("LIST")
+		return
+	case "BRK":
+		h.handleBreak()
+		return
+	case "OFF":
+		h.window.Close()
+		return
+	case "MODE":
+		return // reserved
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch key {
+	case "CLR": // backspace
+		if h.cursor > 0 {
+			h.input = append(h.input[:h.cursor-1], h.input[h.cursor:]...)
+			h.cursor--
 		}
+	case "DEL":
+		if h.cursor < len(h.input) {
+			h.input = append(h.input[:h.cursor], h.input[h.cursor+1:]...)
+		}
+	case "SHIFT":
+		h.shift = !h.shift
+	case "SPACE":
+		h.insertLocked(" ")
+	case "◄":
+		if h.cursor > 0 {
+			h.cursor--
+		}
+	case "►":
+		if h.cursor < len(h.input) {
+			h.cursor++
+		}
+	case "HOME":
+		h.cursor = 0
+	case "END":
+		h.cursor = len(h.input)
+	case "▲":
+		h.recallLocked(-1)
+	case "▼":
+		h.recallLocked(+1)
+	case "PGUP":
+		h.scroll = clampInt(h.scroll+displayRows-1, 0, maxInt(len(h.history)-(displayRows-1), 0))
+	case "PGDN":
+		h.scroll = clampInt(h.scroll-(displayRows-1), 0, len(h.history))
 	default:
-		// Append alphanumeric/symbol characters
-		if len(key) == 1 && len(h.inputLine) < 28 {
-			h.inputLine += strings.ToUpper(key)
+		if utf8.RuneCountInString(key) == 1 {
+			h.insertLocked(strings.ToUpper(key))
 		}
 	}
-	h.refreshScreen()
+	h.refreshLocked()
 }
 
-func (h *HandheldComputer) initDisplay() {
-	h.buffer[0] = "READY"
-	h.buffer[1] = "> RUN"
-	h.buffer[2] = "BaZX v" + version.GetBuildInfo()
-	h.buffer[3] = "3071 BYTES FREE"
-	h.buffer[4] = "█"
-	h.refreshScreen()
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
-func (h *HandheldComputer) refreshScreen() {
-	h.buffer[4] = "> " + h.inputLine + "█"
-	for r := 0; r < 5; r++ {
-		line := h.buffer[r]
-		if len(line) < 32 {
-			line += strings.Repeat(" ", 32-len(line))
+func (h *HandheldComputer) insertLocked(s string) {
+	if h.shift {
+		if m, ok := shiftMap[s]; ok {
+			s = m
 		}
-		h.screenText.SetRow(r, widget.TextGridRow{Cells: createGridRow(line)})
+		h.shift = false
+	}
+	rs := []rune(s)
+	if len(h.input)+len(rs) > maxInputLen {
+		return
+	}
+	tail := append([]rune{}, h.input[h.cursor:]...)
+	h.input = append(append(h.input[:h.cursor], rs...), tail...)
+	h.cursor += len(rs)
+	h.scroll = 0
+}
+
+// recallLocked browses the command history (UP / DOWN)
+func (h *HandheldComputer) recallLocked(dir int) {
+	if len(h.cmdHist) == 0 {
+		return
+	}
+	h.cmdPos += dir
+	if h.cmdPos < 0 {
+		h.cmdPos = 0
+	}
+	if h.cmdPos >= len(h.cmdHist) {
+		h.cmdPos = len(h.cmdHist)
+		h.input, h.cursor = nil, 0
+		return
+	}
+	h.input = []rune(h.cmdHist[h.cmdPos])
+	h.cursor = len(h.input)
+}
+
+// *********************************************************************************
+// handleEXE()
+// *********************************************************************************
+func (h *HandheldComputer) handleEXE() {
+	h.mu.Lock()
+	// 1) the interpreter is waiting for a line (INPUT / -MORE-)
+	if ch := h.inCh; ch != nil {
+		text := strings.TrimSpace(string(h.input))
+		if !strings.HasPrefix(h.prompt, "-MORE-") {
+			h.pushLocked(h.prompt + text)
+		}
+		h.inCh = nil
+		h.prompt = defaultPrompt
+		h.input, h.cursor = nil, 0
+		h.refreshLocked()
+		h.mu.Unlock()
+		ch <- inputResult{text: text}
+		return
+	}
+	// 2) a program is running: keep what is typed
+	if h.busy {
+		h.mu.Unlock()
+		return
+	}
+	// 3) normal command
+	text := strings.TrimSpace(string(h.input))
+	h.input, h.cursor = nil, 0
+	h.mu.Unlock()
+	h.command(text)
+}
+
+// command echoes the text and runs it in a goroutine (so BRK / INPUT work)
+func (h *HandheldComputer) command(text string) {
+	if text == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.busy || h.inCh != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.busy = true
+	h.pushLocked(defaultPrompt + text)
+	if n := len(h.cmdHist); n == 0 || h.cmdHist[n-1] != text {
+		h.cmdHist = append(h.cmdHist, text)
+		if len(h.cmdHist) > maxCmdHistory {
+			h.cmdHist = h.cmdHist[1:]
+		}
+	}
+	h.cmdPos = len(h.cmdHist)
+	h.refreshLocked()
+	h.mu.Unlock()
+
+	go func() {
+		h.interpreter.ProcessLine(text)
+		h.mu.Lock()
+		h.busy = false
+		h.refreshLocked()
+		h.mu.Unlock()
+	}()
+}
+
+// handleBreak : BRK key (stops the program, aborts a pending INPUT)
+func (h *HandheldComputer) handleBreak() {
+	h.interpreter.Break()
+	h.mu.Lock()
+	ch := h.inCh
+	if ch != nil {
+		h.inCh = nil
+		h.prompt = defaultPrompt
+		h.input, h.cursor = nil, 0
+		h.refreshLocked()
+	}
+	h.mu.Unlock()
+	if ch != nil {
+		ch <- inputResult{abort: true}
 	}
 }
 
-func createGridRow(text string) []widget.TextGridCell {
-	cells := make([]widget.TextGridCell, len(text))
-	for i, r := range text {
-		cells[i] = widget.TextGridCell{Rune: r}
-	}
-	return cells
-}
-
+// *********************************************************************************
+// buildUI()
+// *********************************************************************************
 func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	// --- LCD DISPLAY SECTION ---
 	h.screenText = widget.NewTextGrid()
@@ -84,7 +396,7 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	)
 
 	// Top bezel with branding aesthetic
-	bezelLabel := widget.NewLabelWithStyle("BaZX", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	bezelLabel := widget.NewLabelWithStyle(APP_NAME, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 	topSection := container.NewVBox(bezelLabel, lcdContainer)
 
 	// --- KEYBOARD SECTION ---
@@ -100,23 +412,26 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	return container.NewPadded(chassis)
 }
 
+// *********************************************************************************
+// buildKeyboard()
+// *********************************************************************************
 func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
+	btn := func(label string) *widget.Button {
+		return widget.NewButton(label, func() { h.handleInput(label) })
+	}
+
 	// 1. Function / System Control Row
 	funcRow := container.NewGridWithColumns(6,
-		widget.NewButton("RUN", func() { h.handleInput("RUN") }),
-		widget.NewButton("PRO", func() { h.handleInput("PRO") }),
-		widget.NewButton("BRK", func() { h.handleInput("BRK") }),
-		widget.NewButton("CLR", func() { h.handleInput("CLR") }),
-		widget.NewButton("MODE", func() { h.handleInput("MODE") }),
-		widget.NewButton("OFF", func() { h.handleInput("OFF") }),
+		btn("RUN"), btn("PRO"), btn("BRK"), btn("CLR"), btn("MODE"), btn("OFF"),
 	)
 
 	// 2. Numeric Keypad + Basic Math
 	numPad := container.NewGridWithColumns(4,
-		widget.NewButton("7", func() { h.handleInput("7") }), widget.NewButton("8", func() { h.handleInput("8") }), widget.NewButton("9", func() { h.handleInput("9") }), widget.NewButton("/", func() { h.handleInput("/") }),
-		widget.NewButton("4", func() { h.handleInput("4") }), widget.NewButton("5", func() { h.handleInput("5") }), widget.NewButton("6", func() { h.handleInput("6") }), widget.NewButton("*", func() { h.handleInput("*") }),
-		widget.NewButton("1", func() { h.handleInput("1") }), widget.NewButton("2", func() { h.handleInput("2") }), widget.NewButton("3", func() { h.handleInput("3") }), widget.NewButton("-", func() { h.handleInput("-") }),
-		widget.NewButton("0", func() { h.handleInput("0") }), widget.NewButton(".", func() { h.handleInput(".") }), widget.NewButton("=", func() { h.handleInput("=") }), widget.NewButton("+", func() { h.handleInput("+") }))
+		btn("7"), btn("8"), btn("9"), btn("/"),
+		btn("4"), btn("5"), btn("6"), btn("*"),
+		btn("1"), btn("2"), btn("3"), btn("-"),
+		btn("0"), btn("."), btn("="), btn("+"),
+	)
 
 	// 3. QWERTY Alpha Layout
 	r1 := []string{"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"}
@@ -126,20 +441,14 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 	makeRow := func(keys []string) *fyne.Container {
 		grid := container.NewGridWithColumns(len(keys))
 		for _, k := range keys {
-			key := k
-			grid.Add(widget.NewButton(key, func() { h.handleInput(key) }))
+			grid.Add(btn(k))
 		}
 		return grid
 	}
 
 	// 4. Bottom Control Row (Space, Arrows, Symbols, EXE)
-	bottomRow := container.NewGridWithColumns(6,
-		widget.NewButton("SHIFT", func() { h.handleInput("SHIFT") }),
-		widget.NewButton("SPACE", func() { h.handleInput("SPACE") }),
-		widget.NewButton("▲", func() { h.handleInput("▲") }),
-		widget.NewButton("▼", func() { h.handleInput("▼") }),
-		widget.NewButton("◄", func() { h.handleInput("◄") }),
-		widget.NewButton("EXE", func() { h.handleInput("EXE") }),
+	bottomRow := container.NewGridWithColumns(7,
+		btn("SHIFT"), btn("SPACE"), btn("▲"), btn("▼"), btn("◄"), btn("►"), btn("EXE"),
 	)
 
 	qwertyBox := container.NewVBox(
@@ -150,10 +459,7 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 	)
 
 	// Split Main Keyboard vs NumPad
-	mainKeys := container.NewHSplit(
-		qwertyBox,
-		numPad,
-	)
+	mainKeys := container.NewHSplit(qwertyBox, numPad)
 	mainKeys.SetOffset(0.70) // 70% QWERTY, 30% NumPad
 
 	return container.NewVBox(
@@ -161,23 +467,4 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 		widget.NewSeparator(),
 		mainKeys,
 	)
-}
-
-func (h *HandheldComputer) PrintToScreen(msg string) {
-	// Shift LCD display lines upward
-	for i := 0; i < 4; i++ {
-		h.buffer[i] = h.buffer[i+1]
-	}
-	h.buffer[4] = msg
-	h.refreshScreen()
-}
-
-func (h *HandheldComputer) handleEXE() {
-	fmt.Println("Executing command:", h.inputLine)
-	currentCmd := h.inputLine
-	h.PrintToScreen("> " + currentCmd)
-	h.inputLine = ""
-
-	// Pass the statement directly to the BASIC engine
-	h.interpreter.ProcessLine(currentCmd)
 }

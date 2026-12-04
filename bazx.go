@@ -1,24 +1,56 @@
 package main
 
+// *********************************************************************************
+//
+// BBBBBBBBBBBBBBBBB                     ZZZZZZZZZZZZZZZZZZZXXXXXXX       XXXXXXX
+// B::::::::::::::::B                    Z:::::::::::::::::ZX:::::X       X:::::X
+// B::::::BBBBBB:::::B                   Z:::::::::::::::::ZX:::::X       X:::::X
+// BB:::::B     B:::::B                  Z:::ZZZZZZZZ:::::Z X::::::X     X::::::X
+//   B::::B     B:::::B  aaaaaaaaaaaaa   ZZZZZ     Z:::::Z  XXX:::::X   X:::::XXX
+//   B::::B     B:::::B  a::::::::::::a          Z:::::Z       X:::::X X:::::X
+//   B::::BBBBBB:::::B   aaaaaaaaa:::::a        Z:::::Z         X:::::X:::::X
+//   B:::::::::::::BB             a::::a       Z:::::Z           X:::::::::X
+//   B::::BBBBBB:::::B     aaaaaaa:::::a      Z:::::Z            X:::::::::X
+//   B::::B     B:::::B  aa::::::::::::a     Z:::::Z            X:::::X:::::X
+//   B::::B     B:::::B a::::aaaa::::::a    Z:::::Z            X:::::X X:::::X
+//   B::::B     B:::::Ba::::a    a:::::a ZZZ:::::Z     ZZZZZXXX:::::X   X:::::XXX
+// BB:::::BBBBBB::::::Ba::::a    a:::::a Z::::::ZZZZZZZZ:::ZX::::::X     X::::::X
+// B:::::::::::::::::B a:::::aaaa::::::a Z:::::::::::::::::ZX:::::X       X:::::X
+// B::::::::::::::::B   a::::::::::aa:::aZ:::::::::::::::::ZX:::::X       X:::::X
+// BBBBBBBBBBBBBBBBB     aaaaaaaaaa  aaaaZZZZZZZZZZZZZZZZZZZXXXXXXX       XXXXXXX
+//
+// *********************************************************************************
+
+// *********************************************************************************
+// IMPORTS
+// *********************************************************************************
 import (
+	"bazx/version"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 )
 
+// *********************************************************************************
+// main()
+// *********************************************************************************
 func main() {
-	myApp := app.NewWithID("fr.ozf.bazx")
+	myApp := app.NewWithID(APP_ID)
 	myApp.Settings().SetTheme(&RetroLCDTheme{})
-	w := myApp.NewWindow("Go Pocket BASIC")
+	w := myApp.NewWindow(APP_NAME + " v" + version.GetBuildInfo())
 	w.Resize(fyne.NewSize(720, 480))
 	hc := &HandheldComputer{window: w}
 	w.SetContent(hc.buildUI())
 	hc.interpreter = NewInterpreter(hc.PrintToScreen)
+	hc.interpreter.SetInputFunc(hc.readInput)
+	hc.interpreter.SetClearFunc(hc.ClearScreen)
+	hc.interpreter.SetBeepFunc(playBeep)
 
 	hc.initDisplay()
 
+	// Physical keyboard: same path as the on-screen keys
 	w.Canvas().SetOnTypedRune(func(r rune) {
-		hc.inputLine += string(r)
-		hc.refreshScreen()
+		hc.handleInput(string(r))
 	})
 
 	w.Canvas().SetOnTypedKey(func(k *fyne.KeyEvent) {
@@ -27,6 +59,10 @@ func main() {
 			hc.handleInput("EXE")
 		case fyne.KeyBackspace:
 			hc.handleInput("CLR")
+		case fyne.KeyDelete:
+			hc.handleInput("DEL")
+		case fyne.KeyEscape:
+			hc.handleInput("BRK")
 		case fyne.KeyLeft:
 			hc.handleInput("◄")
 		case fyne.KeyRight:
@@ -35,9 +71,16 @@ func main() {
 			hc.handleInput("▲")
 		case fyne.KeyDown:
 			hc.handleInput("▼")
+		case fyne.KeyHome:
+			hc.handleInput("HOME")
+		case fyne.KeyEnd:
+			hc.handleInput("END")
+		case fyne.KeyPageUp:
+			hc.handleInput("PGUP")
+		case fyne.KeyPageDown:
+			hc.handleInput("PGDN")
 		}
 	})
 
-	hc.refreshScreen()
 	w.ShowAndRun()
 }

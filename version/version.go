@@ -23,16 +23,16 @@ const GitURL string = "github.com/jplozf/bazx"
 // VARIABLES
 // ****************************************************************************
 // CommitCount is a variable that holds the number of commits.
-var GitCommitCount int
+var GitCommitCount = "0"
 
 // ShortCommitHash is a variable that holds the short hexadecimal hash of the last commit.
-var GitShortCommitHash string
+var GitShortCommitHash = "dev"
 
 // ****************************************************************************
 // GetBuildInfo() returns the current build info.
 // ****************************************************************************
 func GetBuildInfo() string {
-	return fmt.Sprintf("%s.%d-%s", MajorVersion, GitCommitCount, GitShortCommitHash)
+	return fmt.Sprintf("%s.%s-%s", MajorVersion, GitCommitCount, GitShortCommitHash)
 }
 
 // ****************************************************************************
