@@ -7,6 +7,7 @@ import (
 	"bazx/version"
 	"strings"
 	"sync"
+	"math"
 	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
@@ -21,7 +22,7 @@ import (
 // *********************************************************************************
 const (
 	displayRows   = 5
-	displayCols   = 32
+	displayCols   = 80
 	maxInputLen   = 128 // the input line scrolls horizontally on the LCD
 	maxHistory    = 500 // scrollback lines
 	maxCmdHistory = 50
@@ -30,8 +31,21 @@ const (
 
 // On-screen SHIFT layer (physical keyboard types these characters directly)
 var shiftMap = map[string]string{
-	"1": "!", "2": "\"", "7": "'", "8": "(", "9": ")",
-	",": "<", ".": ">", "=": "^", ";": "?", "/": "\\", "-": "_",
+	"1": "!", "2": "\"", "3": "#", "4": "&", "5": "%", "7": "'", "8": "(", "9": ")", "0": "@",
+	",": "<", ".": ">", "=": "^", ";": "?", ":": "|", "/": "\\", "-": "_",
+}
+
+// shiftLabel : ce qu'affiche une touche quand SHIFT est actif
+func shiftLabel(base string) string {
+	if m, ok := shiftMap[base]; ok {
+		return m
+	}
+	return strings.ToLower(base) // lettres ; sans effet sur les autres
+}
+
+type keyDef struct {
+	btn  *widget.Button
+	base string
 }
 
 // Reverse video for the cursor cell
@@ -61,6 +75,21 @@ type HandheldComputer struct {
 	inCh    chan inputResult // non-nil while INPUT (or -MORE-) waits for a line
 	cmdHist []string
 	cmdPos  int
+	
+	keys        []keyDef       // touches dont l'étiquette change avec SHIFT
+    shiftBtn    *widget.Button
+    labelsShift bool           // état SHIFT actuellement affiché sur le clavier
+}
+
+// Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
+// (valeur positive) ou s'il reste un vide (valeur négative).
+const lcdMargin float32 = 0
+
+// lcdWindowWidth donne la largeur de fenêtre pour afficher exactement
+// displayCols colonnes dans la police monospace du thème.
+func lcdWindowWidth() float32 {
+	cw := fyne.MeasureText("M", theme.TextSize(), fyne.TextStyle{Monospace: true}).Width
+	return float32(math.Ceil(float64(cw*displayCols + 4*theme.Padding() + lcdMargin)))
 }
 
 // *********************************************************************************
@@ -136,12 +165,34 @@ func (h *HandheldComputer) refreshLocked() {
 	}
 	rows[outRows] = widget.TextGridRow{Cells: cells}
 
+    shift := h.shift
+    relabel := shift != h.labelsShift
+    h.labelsShift = shift
+    keys, sb := h.keys, h.shiftBtn
+    
 	grid := h.screenText
 	fyne.Do(func() {
 		for r, row := range rows {
 			grid.SetRow(r, row)
 		}
 		grid.Refresh()
+		if relabel {
+        	for _, k := range keys {
+        		if shift {
+        			k.btn.SetText(shiftLabel(k.base))
+        		} else {
+        			k.btn.SetText(k.base)
+        		}
+        	}
+        	if sb != nil {
+        		if shift {
+        			sb.Importance = widget.HighImportance
+        		} else {
+        			sb.Importance = widget.MediumImportance
+        		}
+        		sb.Refresh()
+        	}
+        }
 	})
 }
 
@@ -262,10 +313,10 @@ func (h *HandheldComputer) handleInput(key string) {
 		h.scroll = clampInt(h.scroll+displayRows-1, 0, maxInt(len(h.history)-(displayRows-1), 0))
 	case "PGDN":
 		h.scroll = clampInt(h.scroll-(displayRows-1), 0, len(h.history))
-	default:
-		if utf8.RuneCountInString(key) == 1 {
-			h.insertLocked(strings.ToUpper(key))
-		}
+    default:
+    	if utf8.RuneCountInString(key) == 1 {
+    		h.insertLocked(key)
+    	}
 	}
 	h.refreshLocked()
 }
@@ -281,8 +332,12 @@ func (h *HandheldComputer) insertLocked(s string) {
 	if h.shift {
 		if m, ok := shiftMap[s]; ok {
 			s = m
+		} else {
+			s = strings.ToLower(s)
 		}
 		h.shift = false
+	} else {
+		s = strings.ToUpper(s)
 	}
 	rs := []rune(s)
 	if len(h.input)+len(rs) > maxInputLen {
@@ -407,8 +462,9 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	)
 
 	// Top bezel with branding aesthetic
-	bezelLabel := widget.NewLabelWithStyle(APP_NAME, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-	topSection := container.NewVBox(bezelLabel, lcdContainer)
+	// bezelLabel := widget.NewLabelWithStyle(APP_NAME, fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	// topSection := container.NewVBox(bezelLabel, lcdContainer)
+	topSection := container.NewVBox(lcdContainer)
 
 	// --- KEYBOARD SECTION ---
 	keyboard := h.buildKeyboard()
@@ -431,6 +487,12 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 		return widget.NewButton(label, func() { h.handleInput(label) })
 	}
 
+    key := func(label string) *widget.Button {
+    	b := btn(label)
+    	h.keys = append(h.keys, keyDef{b, label})
+    	return b
+    }
+    
 	// 1. Function / System Control Row
 	funcRow := container.NewGridWithColumns(6,
 		btn("RUN"), btn("PRO"), btn("BRK"), btn("CLR"), btn("MODE"), btn("OFF"),
@@ -438,11 +500,11 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 
 	// 2. Numeric Keypad + Basic Math
 	numPad := container.NewGridWithColumns(4,
-		btn("7"), btn("8"), btn("9"), btn("/"),
-		btn("4"), btn("5"), btn("6"), btn("*"),
-		btn("1"), btn("2"), btn("3"), btn("-"),
-		btn("0"), btn("."), btn("="), btn("+"),
-	)
+		key("7"), key("8"), key("9"), key("/"),
+		key("4"), key("5"), key("6"), key("*"),
+		key("1"), key("2"), key("3"), key("-"),
+		key("0"), key("."), key("="), key("+"),
+	)	
 
 	// 3. QWERTY Alpha Layout
 	r1 := []string{"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"}
@@ -458,9 +520,10 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 	}
 
 	// 4. Bottom Control Row (Space, Arrows, Symbols, EXE)
-	bottomRow := container.NewGridWithColumns(7,
-		btn("SHIFT"), btn("SPACE"), btn("▲"), btn("▼"), btn("◄"), btn("►"), btn("EXE"),
-	)
+    h.shiftBtn = btn("SHIFT")
+    bottomRow := container.NewGridWithColumns(7,
+    	h.shiftBtn, btn("SPACE"), btn("▲"), btn("▼"), btn("◄"), btn("►"), btn("EXE"),
+    )
 
 	qwertyBox := container.NewVBox(
 		makeRow(r1),
@@ -479,3 +542,4 @@ func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
 		mainKeys,
 	)
 }
+

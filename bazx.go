@@ -25,11 +25,18 @@ package main
 // IMPORTS
 // *********************************************************************************
 import (
+    _ "embed"
+    
 	"bazx/version"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 )
+
+//go:embed bazx.png
+var iconData []byte
+
+var appIcon = fyne.NewStaticResource("bazx.png", iconData)
 
 // *********************************************************************************
 // main()
@@ -38,9 +45,15 @@ func main() {
 	myApp := app.NewWithID(APP_ID)
 	myApp.Settings().SetTheme(&RetroLCDTheme{})
 	w := myApp.NewWindow(APP_NAME + " v" + version.GetBuildInfo())
-	w.Resize(fyne.NewSize(720, 480))
-	hc := &HandheldComputer{window: w}
-	w.SetContent(hc.buildUI())
+	w.SetIcon(appIcon)
+    hc := &HandheldComputer{window: w}
+    w.SetContent(hc.buildUI())
+    width := lcdWindowWidth()
+    if mw := w.Content().MinSize().Width; mw > width { // le clavier ne doit pas être comprimé
+    	width = mw
+    }
+    w.Resize(fyne.NewSize(width, w.Content().MinSize().Height))
+    w.SetFixedSize(true)
 	hc.interpreter = NewInterpreter(hc.PrintToScreen)
 	hc.interpreter.SetInputFunc(hc.readInput)
 	hc.interpreter.SetClearFunc(hc.ClearScreen)

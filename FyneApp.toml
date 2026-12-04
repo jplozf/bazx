@@ -1,2 +1,6 @@
+[Details]
+Icon = "bazx.png"
+Build = 1
+
 [Migrations]
-  fyneDo = true
+fyneDo = true
