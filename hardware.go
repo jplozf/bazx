@@ -10,6 +10,7 @@ import (
 	"math"
 	"unicode/utf8"
 	"image/color"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -28,6 +29,7 @@ const (
 	maxHistory    = 500 // scrollback lines
 	maxCmdHistory = 50
 	defaultPrompt = "> "
+	fkeyEnter     = "_"
 )
 
 // On-screen SHIFT layer (physical keyboard types these characters directly)
@@ -41,7 +43,7 @@ var shiftMap = map[string]string{
 var shiftArrow = map[string]string{"▲": "PGUP", "▼": "PGDN", "◄": "HOME", "►": "END"}
 
 // Touches du haut : texte inséré sans SHIFT (à redéfinir ici)
-var defaultFKeys = [6]string{"PRINT ", "INPUT ", "GOTO ", "IF ", "THEN ", "LIST"}
+var defaultFKeys = [6]string{"PRINT ", "INPUT ", "GOTO ", "IF ", "THEN ", "LIST_"}
 
 type keyDef struct {
 	btn           *widget.Button
@@ -448,8 +450,49 @@ func (h *HandheldComputer) fkeyLocked(key string) {
 		h.insertLocked(key) // shiftMap["F1"] = "!" ...
 		return
 	}
-	if s := h.fkeys[int(key[1]-'1')]; s != "" {
+	s := h.fkeys[int(key[1]-'1')]
+	switch {
+	case s == "":
+	case strings.Contains(s, fkeyEnter):
+		h.runFKey(s)
+	default:
 		h.insertRawLocked(s)
+	}
+}
+
+// runFKey : insère chaque morceau puis le valide (comme EXE), dans l'ordre.
+// Appelée avec h.mu tenu : tout le travail se fait dans une goroutine.
+func (h *HandheldComputer) runFKey(text string) {
+	parts := strings.Split(text, fkeyEnter)
+	go func() {
+		for i, part := range parts {
+			h.mu.Lock()
+			if i == 0 {
+				h.input, h.cursor = nil, 0 // la commande remplace la saisie en cours
+			}
+			h.insertRawLocked(part)
+			h.refreshLocked()
+			h.mu.Unlock()
+
+			if i == len(parts)-1 {
+				return // texte après le dernier "_" : inséré, non validé
+			}
+			h.handleEXE()
+			h.waitIdle()
+		}
+	}()
+}
+
+// waitIdle attend la fin de la commande ou du programme en cours
+func (h *HandheldComputer) waitIdle() {
+	for {
+		h.mu.Lock()
+		busy := h.busy
+		h.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -703,9 +746,18 @@ func (h *HandheldComputer) PowerOff() {
 }
 
 // fkeyLabel : texte de la touche, ou F1..F6 si elle est vide
+// maxFKeyLabel : longueur maximale du libellé d'une touche du haut.
+// Au-delà, il est tronqué avec "…" pour ne pas élargir le clavier (et la fenêtre).
+const maxFKeyLabel = 6
+
+// fkeyLabel : libellé de la touche (tronqué), ou F1..F6 si elle est vide
 func fkeyLabel(i int, text string) string {
-	if l := strings.TrimSpace(text); l != "" {
-		return l
+	l := strings.TrimSpace(text)
+	if l == "" {
+		return "F" + string(rune('1'+i))
 	}
-	return "F" + string(rune('1'+i))
+	if r := []rune(l); len(r) > maxFKeyLabel {
+		l = string(r[:maxFKeyLabel-1]) + "…"
+	}
+	return l
 }
