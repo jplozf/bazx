@@ -58,6 +58,8 @@ func main() {
 	hc.interpreter.SetInputFunc(hc.readInput)
 	hc.interpreter.SetClearFunc(hc.ClearScreen)
 	hc.interpreter.SetBeepFunc(playBeep)
+	hc.interpreter.SetDefKeyFunc(hc.SetFKey)
+	hc.interpreter.SetOffFunc(hc.PowerOff)
 
 	hc.initDisplay()
 
@@ -92,6 +94,18 @@ func main() {
 			hc.handleInput("PGUP")
 		case fyne.KeyPageDown:
 			hc.handleInput("PGDN")
+		case fyne.KeyF1:
+			hc.handleInput("F1")
+		case fyne.KeyF2:
+			hc.handleInput("F2")
+		case fyne.KeyF3:
+			hc.handleInput("F3")
+		case fyne.KeyF4:
+			hc.handleInput("F4")
+		case fyne.KeyF5:
+			hc.handleInput("F5")
+		case fyne.KeyF6:
+			hc.handleInput("F6")			
 		}
 	})
 

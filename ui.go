@@ -31,6 +31,7 @@ var (
 	ColorKeyCapSpecial = color.NRGBA{R: 0xBF, G: 0xB9, B: 0xA3, A: 0xFF} // Grey plastic key
 	ColorKeyText       = color.NRGBA{R: 0xE0, G: 0xE0, B: 0xE0, A: 0xFF} // Key legend text
 	ColorLid           = color.NRGBA{R: 0xC8, G: 0xC8, B: 0xC8, A: 0xFF} // Grey plastic lid
+	ColorKeyCapBrown   = color.NRGBA{R: 0xB8, G: 0x9B, B: 0x72, A: 0xFF} // Light brown plastic key
 )
 
 // *********************************************************************************

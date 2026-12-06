@@ -24,7 +24,6 @@ const (
 	maxStack   = 64     // max depth for GOSUB / FOR
 	listPage   = 4      // lines shown by LIST before "-MORE-"
 	zoneWidth  = 8      // PRINT "," tab zone
-	programDir = "programs"
 	progExt    = ".BAS"
 )
 
@@ -81,6 +80,8 @@ type Interpreter struct {
 	inputFunc func(prompt string) (string, bool) // blocking keyboard input (false = BREAK)
 	clearFunc func()                             // CLS
 	beepFunc  func(freq, ms float64)             // BEEP (blocking)
+	offFunc   func()                             // OFF (quit the application)
+	defKeyFunc func(n int, text string, restore bool) // DEFKEY
 
 	// execution state
 	prog       []progLine // [0] = direct line, then program lines in order
@@ -94,6 +95,17 @@ type Interpreter struct {
 	out        string // pending (not yet printed) output line
 	brk        atomic.Bool
 	rng        *rand.Rand
+}
+
+// programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
+// du répertoire de lancement
+var programDir = defaultProgramDir()
+
+func defaultProgramDir() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".bazx", "programs")
+	}
+	return "programs"
 }
 
 // *********************************************************************************
@@ -114,6 +126,8 @@ func NewInterpreter(outputFn func(string)) *Interpreter {
 func (bi *Interpreter) SetInputFunc(f func(string) (string, bool)) { bi.inputFunc = f }
 func (bi *Interpreter) SetClearFunc(f func())                      { bi.clearFunc = f }
 func (bi *Interpreter) SetBeepFunc(f func(freq, ms float64))       { bi.beepFunc = f }
+func (bi *Interpreter) SetOffFunc(f func())                        { bi.offFunc = f }
+func (bi *Interpreter) SetDefKeyFunc(f func(n int, text string, restore bool)) { bi.defKeyFunc = f }
 
 // Break may be called from another goroutine (BRK key)
 func (bi *Interpreter) Break() { bi.brk.Store(true) }
@@ -334,6 +348,11 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.doNext(rest)
 	case "END":
 		bi.halted = true
+	case "OFF":
+		bi.halted = true
+		if bi.offFunc != nil {
+			bi.offFunc()
+		}
 	case "STOP":
 		fail("STOP")
 	case "DIM":
@@ -372,12 +391,14 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.doSave(rest)
 	case "LOAD":
 		bi.doLoad(rest)
-	case "FILES":
+	case "FILES", "CAT":
 		bi.doFiles()
 	case "PAUSE":
 		bi.doPause(rest)
 	case "BEEP":
 		bi.doBeep(rest)
+	case "DEFKEY":
+		bi.doDefKey(rest)
 	case "RANDOMIZE":
 		seed := time.Now().UnixNano()
 		if t := strings.TrimSpace(rest); t != "" {
@@ -386,12 +407,12 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.rng = rand.New(rand.NewSource(seed))
 	case "HELP":
 		for _, l := range []string{
-			"RUN LIST NEW SAVE LOAD FILES",
+			"RUN LIST NEW SAVE LOAD FILES CAT",
 			"PRINT INPUT LET IF/THEN/ELSE",
 			"GOTO GOSUB RETURN FOR NEXT",
 			"DIM READ DATA RESTORE REM",
-			"CLS BEEP PAUSE END STOP",
-			"RANDOMIZE",
+			"CLS BEEP DEFKEY PAUSE END STOP",
+			"RANDOMIZE OFF",
 		} {
 			bi.printFunc(l)
 		}
@@ -733,6 +754,28 @@ func (bi *Interpreter) doBeep(rest string) {
 	}
 	if bi.beepFunc != nil {
 		bi.beepFunc(freq, dur)
+	}
+}
+
+// DEFKEY n,"text"  : redefine programmable key n (1..6)
+// DEFKEY n         : restore the default text of key n
+func (bi *Interpreter) doDefKey(rest string) {
+	p := newParser(bi, rest)
+	n := int(numOf(p.parseExpr()))
+	text, restore := "", true
+	if p.accept(',') {
+		v := p.parseExpr()
+		if !v.IsStr {
+			fail("TYPE MISMATCH")
+		}
+		text, restore = v.S, false
+	}
+	p.expectEnd()
+	if n < 1 || n > 6 {
+		fail("BAD ARGUMENT")
+	}
+	if bi.defKeyFunc != nil {
+		bi.defKeyFunc(n, text, restore)
 	}
 }
 

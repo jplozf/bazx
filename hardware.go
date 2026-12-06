@@ -9,6 +9,7 @@ import (
 	"sync"
 	"math"
 	"unicode/utf8"
+	"image/color"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -31,21 +32,80 @@ const (
 
 // On-screen SHIFT layer (physical keyboard types these characters directly)
 var shiftMap = map[string]string{
-	"1": "!", "2": "\"", "3": "#", "4": "&", "5": "%", "7": "'", "8": "(", "9": ")", "0": "@",
-	",": "<", ".": ">", "=": "^", ";": "?", ":": "|", "/": "\\", "-": "_",
+	"/": "?", "*": "^", "-": "_", "+": "@", "=": "'",
+	"(": "<", ")": ">",
+	"F1": "!", "F2": "\"", "F3": "#", "F4": "$", "F5": "%", "F6": "&",
 }
 
-// shiftLabel : ce qu'affiche une touche quand SHIFT est actif
+// SHIFT + flèche = fonctions d'édition
+var shiftArrow = map[string]string{"▲": "PGUP", "▼": "PGDN", "◄": "HOME", "►": "END"}
+
+// Touches du haut : texte inséré sans SHIFT (à redéfinir ici)
+var defaultFKeys = [6]string{"PRINT ", "INPUT ", "GOTO ", "IF ", "THEN ", "LIST"}
+
+type keyDef struct {
+	btn           *widget.Button
+	base, shifted string // étiquettes sans / avec SHIFT
+}
+
+// keyTheme : thème local qui ne change que la couleur des touches
+type keyTheme struct {
+	fyne.Theme
+	button color.Color
+}
+
+func (t *keyTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameButton {
+		return t.button
+	}
+	return t.Theme.Color(name, variant)
+}
+
+// splitLayout : clavier alphabétique | espace | trait | espace | pavé numérique
+type splitLayout struct {
+	ratio float32 // part de la largeur donnée à gauche
+	gap   float32 // espace de chaque côté du trait
+}
+
+func (l *splitLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	a, s, b := objs[0].MinSize(), objs[1].MinSize(), objs[2].MinSize()
+	h := a.Height
+	if b.Height > h {
+		h = b.Height
+	}
+	return fyne.NewSize(a.Width+s.Width+b.Width+2*l.gap, h)
+}
+
+func (l *splitLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	sepW := objs[1].MinSize().Width
+	avail := size.Width - sepW - 2*l.gap
+	left := avail * l.ratio
+	right := avail - left
+
+	objs[0].Move(fyne.NewPos(0, 0))
+	objs[0].Resize(fyne.NewSize(left, size.Height))
+
+	objs[1].Move(fyne.NewPos(left+l.gap, 0))
+	objs[1].Resize(fyne.NewSize(sepW, size.Height))
+
+	objs[2].Move(fyne.NewPos(left+l.gap+sepW+l.gap, 0))
+	objs[2].Resize(fyne.NewSize(right, size.Height))
+}
+
 func shiftLabel(base string) string {
+	if base == "SPACE" {
+		base = " "
+	}
 	if m, ok := shiftMap[base]; ok {
 		return m
 	}
-	return strings.ToLower(base) // lettres ; sans effet sur les autres
-}
-
-type keyDef struct {
-	btn  *widget.Button
-	base string
+	if m, ok := shiftArrow[base]; ok {
+		return m
+	}
+	if utf8.RuneCountInString(base) == 1 {
+		return strings.ToLower(base)
+	}
+	return base
 }
 
 // Reverse video for the cursor cell
@@ -76,9 +136,12 @@ type HandheldComputer struct {
 	cmdHist []string
 	cmdPos  int
 	
+	fkeys 	[6]string
+	fkeyIdx [6]int // position des touches du haut dans h.keys
 	keys        []keyDef       // touches dont l'étiquette change avec SHIFT
     shiftBtn    *widget.Button
     labelsShift bool           // état SHIFT actuellement affiché sur le clavier
+    
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -133,6 +196,23 @@ func makeCells(text string, cursorCol int) []widget.TextGridCell {
 	return cells
 }
 
+// pressCmd : touche à l'écran qui devient une commande avec SHIFT
+func (h *HandheldComputer) pressCmd(label, cmd string) {
+	h.mu.Lock()
+	shifted := h.shift
+	if shifted {
+		h.shift = false
+		h.refreshLocked() // rétablit les étiquettes du clavier
+	}
+	h.mu.Unlock()
+
+	if shifted {
+		h.handleInput(cmd)
+	} else {
+		h.handleInput(label)
+	}
+}
+
 // refreshLocked redraws the 5 LCD rows (h.mu must be held):
 // rows 0-3 = output (scrollable), row 4 = prompt + input line with cursor.
 // The rows are computed here, then applied in the Fyne UI thread (fyne.Do),
@@ -168,7 +248,7 @@ func (h *HandheldComputer) refreshLocked() {
     shift := h.shift
     relabel := shift != h.labelsShift
     h.labelsShift = shift
-    keys, sb := h.keys, h.shiftBtn
+	keys, sb := append([]keyDef(nil), h.keys...), h.shiftBtn
     
 	grid := h.screenText
 	fyne.Do(func() {
@@ -177,13 +257,13 @@ func (h *HandheldComputer) refreshLocked() {
 		}
 		grid.Refresh()
 		if relabel {
-        	for _, k := range keys {
-        		if shift {
-        			k.btn.SetText(shiftLabel(k.base))
-        		} else {
-        			k.btn.SetText(k.base)
-        		}
-        	}
+			for _, k := range keys {
+				if shift {
+					k.btn.SetText(k.shifted)
+				} else {
+					k.btn.SetText(k.base)
+				}
+			}
         	if sb != nil {
         		if shift {
         			sb.Importance = widget.HighImportance
@@ -271,7 +351,8 @@ func (h *HandheldComputer) handleInput(key string) {
 		h.handleBreak()
 		return
 	case "OFF":
-		h.window.Close()
+		h.PowerOff()
+	return
 		return
 	case "MODE":
 		return // reserved
@@ -279,6 +360,12 @@ func (h *HandheldComputer) handleInput(key string) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.shift { // SHIFT + flèche = édition / défilement
+		if alt, ok := shiftArrow[key]; ok {
+			key = alt
+			h.shift = false
+		}
+	}
 	switch key {
 	case "CLR": // backspace
 		if h.cursor > 0 {
@@ -313,6 +400,8 @@ func (h *HandheldComputer) handleInput(key string) {
 		h.scroll = clampInt(h.scroll+displayRows-1, 0, maxInt(len(h.history)-(displayRows-1), 0))
 	case "PGDN":
 		h.scroll = clampInt(h.scroll-(displayRows-1), 0, len(h.history))
+	case "F1", "F2", "F3", "F4", "F5", "F6":
+		h.fkeyLocked(key)
     default:
     	if utf8.RuneCountInString(key) == 1 {
     		h.insertLocked(key)
@@ -339,6 +428,10 @@ func (h *HandheldComputer) insertLocked(s string) {
 	} else {
 		s = strings.ToUpper(s)
 	}
+	h.insertRawLocked(s)
+}
+
+func (h *HandheldComputer) insertRawLocked(s string) {
 	rs := []rune(s)
 	if len(h.input)+len(rs) > maxInputLen {
 		return
@@ -347,6 +440,17 @@ func (h *HandheldComputer) insertLocked(s string) {
 	h.input = append(append(h.input[:h.cursor], rs...), tail...)
 	h.cursor += len(rs)
 	h.scroll = 0
+}
+
+// touches du haut : symbole avec SHIFT, sinon texte redéfinissable
+func (h *HandheldComputer) fkeyLocked(key string) {
+	if h.shift {
+		h.insertLocked(key) // shiftMap["F1"] = "!" ...
+		return
+	}
+	if s := h.fkeys[int(key[1]-'1')]; s != "" {
+		h.insertRawLocked(s)
+	}
 }
 
 // recallLocked browses the command history (UP / DOWN)
@@ -483,63 +587,125 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 // buildKeyboard()
 // *********************************************************************************
 func (h *HandheldComputer) buildKeyboard() fyne.CanvasObject {
+	h.fkeys = loadFKeys() // ~/.bazx/fkeys.json, ou les valeurs par défaut
+
+	// btn : touche sans caractère secondaire
 	btn := func(label string) *widget.Button {
 		return widget.NewButton(label, func() { h.handleInput(label) })
 	}
+	// key : touche dont l'étiquette change avec SHIFT
+	key := func(label string) *widget.Button {
+		b := btn(label)
+		h.keys = append(h.keys, keyDef{b, label, shiftLabel(label)})
+		return b
+	}
+	// cmdKey : touche qui devient une commande avec SHIFT (RUN, BRK, OFF)
+	cmdKey := func(label, cmd string) *widget.Button {
+		b := widget.NewButton(label, func() { h.pressCmd(label, cmd) })
+		h.keys = append(h.keys, keyDef{b, label, cmd})
+		return b
+	}
+	// fkey : touche redéfinissable (symbole avec SHIFT)
+	fkey := func(i int) *widget.Button {
+		name := "F" + string(rune('1'+i))
+		label := fkeyLabel(i, h.fkeys[i])
+		b := widget.NewButton(label, func() { h.handleInput(name) })
+		h.fkeyIdx[i] = len(h.keys)
+		h.keys = append(h.keys, keyDef{b, label, shiftMap[name]})
+		return b
+	}
 
-    key := func(label string) *widget.Button {
-    	b := btn(label)
-    	h.keys = append(h.keys, keyDef{b, label})
-    	return b
-    }
-    
-	// 1. Function / System Control Row
-	funcRow := container.NewGridWithColumns(6,
-		btn("RUN"), btn("PRO"), btn("BRK"), btn("CLR"), btn("MODE"), btn("OFF"),
+	// 0. Touches redéfinissables (marron)
+	fRow := container.NewGridWithColumns(6,
+		fkey(0), fkey(1), fkey(2), fkey(3), fkey(4), fkey(5),
 	)
+	topKeys := container.NewThemeOverride(fRow, &keyTheme{
+		Theme:  fyne.CurrentApp().Settings().Theme(),
+		button: ColorKeyCapBrown,
+	})
 
-	// 2. Numeric Keypad + Basic Math
+	// 1. Pavé numérique (orangé)
 	numPad := container.NewGridWithColumns(4,
-		key("7"), key("8"), key("9"), key("/"),
-		key("4"), key("5"), key("6"), key("*"),
-		key("1"), key("2"), key("3"), key("-"),
-		key("0"), key("."), key("="), key("+"),
-	)	
+		btn("7"), btn("8"), btn("9"), key("/"),
+		btn("4"), btn("5"), btn("6"), key("*"),
+		btn("1"), btn("2"), btn("3"), key("-"),
+		btn("0"), btn("."), key("="), key("+"),
+	)
+	numPadColored := container.NewThemeOverride(numPad, &keyTheme{
+		Theme:  fyne.CurrentApp().Settings().Theme(),
+		button: ColorKeyCapCommon,
+	})
 
-	// 3. QWERTY Alpha Layout
+	// 2. QWERTY
 	r1 := []string{"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"}
 	r2 := []string{"A", "S", "D", "F", "G", "H", "J", "K", "L", ";"}
-	r3 := []string{"Z", "X", "C", "V", "B", "N", "M", ",", "$", ":"}
+	r3 := []string{"Z", "X", "C", "V", "B", "N", "M", ",", "$", ":", "(", ")"}
 
 	makeRow := func(keys []string) *fyne.Container {
 		grid := container.NewGridWithColumns(len(keys))
 		for _, k := range keys {
-			grid.Add(btn(k))
+			if k == "$" {
+				grid.Add(cmdKey("$", "OFF")) // SHIFT + $ = OFF
+			} else {
+				grid.Add(key(k))
+			}
 		}
 		return grid
 	}
 
-	// 4. Bottom Control Row (Space, Arrows, Symbols, EXE)
-    h.shiftBtn = btn("SHIFT")
-    bottomRow := container.NewGridWithColumns(7,
-    	h.shiftBtn, btn("SPACE"), btn("▲"), btn("▼"), btn("◄"), btn("►"), btn("EXE"),
-    )
-
-	qwertyBox := container.NewVBox(
-		makeRow(r1),
-		makeRow(r2),
-		makeRow(r3),
-		bottomRow,
+	// 3. Rangée du bas
+	h.shiftBtn = btn("SHIFT")
+	bottomRow := container.NewGridWithColumns(7,
+		h.shiftBtn,
+		cmdKey("SPACE", "BRK"), // SHIFT + SPACE = BRK
+		key("▲"), key("▼"), key("◄"), key("►"),
+		cmdKey("EXE", "RUN"), // SHIFT + EXE = RUN
 	)
 
-	// Split Main Keyboard vs NumPad
-	mainKeys := container.NewHSplit(qwertyBox, numPad)
-	mainKeys.SetOffset(0.70) // 70% QWERTY, 30% NumPad
+	qwertyBox := container.NewVBox(makeRow(r1), makeRow(r2), makeRow(r3), bottomRow)
+	mainKeys := container.New(&splitLayout{ratio: 0.70, gap: 12},
+		qwertyBox, widget.NewSeparator(), numPadColored)
 
 	return container.NewVBox(
-		funcRow,
+		topKeys,
 		widget.NewSeparator(),
 		mainKeys,
 	)
 }
 
+// SetFKey : BASIC "DEFKEY n,text" (restore = retour au texte par défaut)
+func (h *HandheldComputer) SetFKey(n int, text string, restore bool) {
+	i := n - 1
+	h.mu.Lock()
+	if restore {
+		text = defaultFKeys[i]
+	}
+	h.fkeys[i] = text
+	label := fkeyLabel(i, text)
+	kd := &h.keys[h.fkeyIdx[i]]
+	kd.base = label
+	b, shifted := kd.btn, h.shift
+	keys := h.fkeys
+	h.mu.Unlock()
+
+	if !shifted {
+		fyne.Do(func() { b.SetText(label) })
+	}
+	if err := saveFKeys(keys); err != nil {
+		h.PrintToScreen("?CANNOT SAVE KEYS")
+	}
+}
+
+// PowerOff : BASIC "OFF" et touche OFF (SHIFT + $). Peut être appelée depuis
+// la goroutine du BASIC, donc la fermeture passe par fyne.Do.
+func (h *HandheldComputer) PowerOff() {
+	fyne.Do(func() { h.window.Close() })
+}
+
+// fkeyLabel : texte de la touche, ou F1..F6 si elle est vide
+func fkeyLabel(i int, text string) string {
+	if l := strings.TrimSpace(text); l != "" {
+		return l
+	}
+	return "F" + string(rune('1'+i))
+}
