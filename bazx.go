@@ -60,6 +60,10 @@ func main() {
 	hc.interpreter.SetBeepFunc(playBeep)
 	hc.interpreter.SetDefKeyFunc(hc.SetFKey)
 	hc.interpreter.SetOffFunc(hc.PowerOff)
+	hc.interpreter.SetVersionFunc(func() string {
+		return "v" + version.GetBuildInfo()
+	})
+	hc.mapMemory()
 
 	hc.initDisplay()
 

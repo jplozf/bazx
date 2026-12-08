@@ -24,6 +24,7 @@ const (
 	maxStack   = 64     // max depth for GOSUB / FOR
 	listPage   = 4      // lines shown by LIST before "-MORE-"
 	zoneWidth  = 8      // PRINT "," tab zone
+	programDir = "programs"
 	progExt    = ".BAS"
 )
 
@@ -81,11 +82,18 @@ type Interpreter struct {
 	clearFunc func()                             // CLS
 	beepFunc  func(freq, ms float64)             // BEEP (blocking)
 	offFunc   func()                             // OFF (quit the application)
+	versionFunc func() string // VERSION$
+	autoOn     atomic.Bool // AUTO line numbering active
+	autoNext   int
+	autoStep   int
+	regions    []memRegion // pseudo memory map (PEEK / POKE)
+	resetHooks []func()    // called by RESET
 	defKeyFunc func(n int, text string, restore bool) // DEFKEY
 
 	// execution state
 	prog       []progLine // [0] = direct line, then program lines in order
 	index      map[int]int
+	labels     map[string]labelPos // label -> position (line index, statement index)
 	li, si     int
 	halted     bool
 	forStack   []forFrame
@@ -95,17 +103,6 @@ type Interpreter struct {
 	out        string // pending (not yet printed) output line
 	brk        atomic.Bool
 	rng        *rand.Rand
-}
-
-// programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
-// du répertoire de lancement
-var programDir = defaultProgramDir()
-
-func defaultProgramDir() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".bazx", "programs")
-	}
-	return "programs"
 }
 
 // *********************************************************************************
@@ -127,6 +124,7 @@ func (bi *Interpreter) SetInputFunc(f func(string) (string, bool)) { bi.inputFun
 func (bi *Interpreter) SetClearFunc(f func())                      { bi.clearFunc = f }
 func (bi *Interpreter) SetBeepFunc(f func(freq, ms float64))       { bi.beepFunc = f }
 func (bi *Interpreter) SetOffFunc(f func())                        { bi.offFunc = f }
+func (bi *Interpreter) SetVersionFunc(f func() string) { bi.versionFunc = f }
 func (bi *Interpreter) SetDefKeyFunc(f func(n int, text string, restore bool)) { bi.defKeyFunc = f }
 
 // Break may be called from another goroutine (BRK key)
@@ -142,25 +140,37 @@ func (bi *Interpreter) ProcessLine(raw string) {
 	}
 	line = normalize(line)
 
-	if bi.storeLine(line) {
+	// AUTO mode: a bare line number (nothing typed after it) is just skipped
+	if bi.autoOn.Load() && strings.Trim(line, "0123456789") == "" {
+		if n, err := strconv.Atoi(line); err == nil {
+			bi.autoAdvance(n)
+		}
 		return
 	}
+	if ok, n := bi.storeLine(line); ok {
+		if bi.autoOn.Load() && n > 0 {
+			bi.autoAdvance(n)
+		}
+		return
+	}
+	bi.autoOn.Store(false) // an unnumbered line ends AUTO mode
 	bi.runDirect(line)
 }
 
-// storeLine stores/deletes a numbered line. Returns false if line has no number.
-func (bi *Interpreter) storeLine(line string) bool {
+// storeLine stores/deletes a numbered line.
+// Returns (false, 0) if the line has no number, else (true, number).
+func (bi *Interpreter) storeLine(line string) (bool, int) {
 	i := 0
 	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
 		i++
 	}
 	if i == 0 {
-		return false
+		return false, 0
 	}
 	n, err := strconv.Atoi(line[:i])
 	if err != nil || n < 1 || n > 65535 {
 		bi.printFunc("?BAD LINE NUMBER")
-		return true
+		return true, 0
 	}
 	body := strings.TrimSpace(line[i:])
 	if body == "" {
@@ -168,7 +178,7 @@ func (bi *Interpreter) storeLine(line string) bool {
 	} else {
 		bi.lines[n] = body
 	}
-	return true
+	return true, n
 }
 
 // RunProgram kept for compatibility
@@ -197,11 +207,24 @@ func (bi *Interpreter) sortedNums() []int {
 
 func (bi *Interpreter) compile(direct []string) {
 	bi.prog = bi.prog[:0]
-	bi.prog = append(bi.prog, progLine{num: 0, stmts: direct})
+	bi.prog = append(bi.prog, progLine{num: 0, stmts: stripLabels(direct)})
 	bi.index = make(map[int]int)
+	bi.labels = make(map[string]labelPos)
 	for _, n := range bi.sortedNums() {
-		bi.index[n] = len(bi.prog)
-		bi.prog = append(bi.prog, progLine{num: n, stmts: splitStatements(bi.lines[n])})
+		li := len(bi.prog)
+		bi.index[n] = li
+		var clean []string
+		for _, st := range splitStatements(bi.lines[n]) {
+			if strings.HasPrefix(st, labelMark) {
+				name := st[len(labelMark):]
+				if _, dup := bi.labels[name]; !dup { // first definition wins
+					bi.labels[name] = labelPos{li, len(clean)}
+				}
+				continue
+			}
+			clean = append(clean, st)
+		}
+		bi.prog = append(bi.prog, progLine{num: n, stmts: clean})
 	}
 }
 
@@ -328,13 +351,13 @@ func (bi *Interpreter) exec(stmt string) {
 	case "IF":
 		bi.doIf(rest)
 	case "GOTO":
-		bi.gotoLine(int(bi.evalNum(rest)))
+		bi.li, bi.si = bi.resolve(rest)
 	case "GOSUB":
 		if len(bi.retStack) >= maxStack {
 			fail("STACK OVERFLOW")
 		}
 		bi.retStack = append(bi.retStack, retFrame{bi.li, bi.si})
-		bi.gotoLine(int(bi.evalNum(rest)))
+		bi.li, bi.si = bi.resolve(rest)
 	case "RETURN":
 		if len(bi.retStack) == 0 {
 			fail("RETURN W/O GOSUB")
@@ -367,17 +390,12 @@ func (bi *Interpreter) exec(stmt string) {
 			bi.clearFunc()
 		}
 	case "RUN":
-		start := 1
+		li, si := 1, 0
 		if t := strings.TrimSpace(rest); t != "" {
-			n := int(bi.evalNum(t))
-			idx, ok := bi.index[n]
-			if !ok {
-				fail(fmt.Sprintf("NO LINE %d", n))
-			}
-			start = idx
+			li, si = bi.resolve(t)
 		}
 		bi.resetState()
-		bi.li, bi.si = start, 0
+		bi.li, bi.si = li, si
 	case "LIST":
 		bi.doList(rest)
 	case "NEW", "CLR":
@@ -393,6 +411,16 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.doLoad(rest)
 	case "FILES", "CAT":
 		bi.doFiles()
+	case "RESET":
+		for _, f := range bi.resetHooks {
+			f()
+		}
+	case "POKE":
+		bi.doPoke(rest)
+	case "AUTO":
+		bi.doAuto(rest)
+	case "DELAY":
+		bi.doDelay(rest)
 	case "PAUSE":
 		bi.doPause(rest)
 	case "BEEP":
@@ -407,12 +435,12 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.rng = rand.New(rand.NewSource(seed))
 	case "HELP":
 		for _, l := range []string{
-			"RUN LIST NEW SAVE LOAD FILES CAT",
+			"RUN LIST NEW AUTO SAVE LOAD FILES CAT",
 			"PRINT INPUT LET IF/THEN/ELSE",
 			"GOTO GOSUB RETURN FOR NEXT",
 			"DIM READ DATA RESTORE REM",
-			"CLS BEEP DEFKEY PAUSE END STOP",
-			"RANDOMIZE OFF",
+			"CLS BEEP DEFKEY PAUSE DELAY END STOP",
+			"RANDOMIZE OFF PEEK POKE RESET",
 		} {
 			bi.printFunc(l)
 		}
@@ -469,6 +497,10 @@ func (bi *Interpreter) doAssign(rest string) {
 
 func (bi *Interpreter) doPrint(rest string) {
 	p := newParser(bi, rest)
+	if p.word("USING") {
+		bi.doPrintUsing(p)
+		return
+	}
 	newline := true
 	for !p.eof() {
 		newline = true
@@ -572,6 +604,10 @@ func (bi *Interpreter) doIf(rest string) {
 	chosen = strings.TrimSpace(chosen)
 	if chosen == "" {
 		fail("SYNTAX ERROR")
+	}
+	if pos, ok := bi.labels[chosen]; ok && isLabelName(chosen) {
+		bi.li, bi.si = pos.li, pos.si
+		return
 	}
 	if n, err := strconv.Atoi(chosen); err == nil {
 		bi.gotoLine(n)
@@ -730,7 +766,21 @@ func (bi *Interpreter) doList(rest string) {
 	}
 }
 
+// PAUSE : like PRINT, then waits about 0.85 s (BRK interrupts)
 func (bi *Interpreter) doPause(rest string) {
+	bi.doPrint(rest)
+	bi.flush()
+	end := time.Now().Add(850 * time.Millisecond)
+	for time.Now().Before(end) {
+		if bi.brk.Load() {
+			fail("BREAK")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// DELAY n : plain wait, n in 1/50 s (this was PAUSE n before)
+func (bi *Interpreter) doDelay(rest string) {
 	ticks := bi.evalNum(rest) // 1 tick = 1/50 s, like the ZX
 	end := time.Now().Add(time.Duration(ticks*20) * time.Millisecond)
 	for time.Now().Before(end) {
@@ -1211,7 +1261,7 @@ func (p *parser) parseIdent() Value {
 				}
 			}
 			p.expect(')')
-		} else if name != "PI" && name != "RND" && name != "TIMER" {
+		} else if !noParenFuncs[name] {
 			fail("SYNTAX ERROR")
 		}
 		return p.bi.callFunc(name, args)
@@ -1230,6 +1280,8 @@ var funcNames = map[string]bool{
 	"SQR": true, "SIN": true, "COS": true, "TAN": true, "ATN": true, "EXP": true,
 	"LOG": true, "LEN": true, "ASC": true, "VAL": true, "CHR$": true, "STR$": true,
 	"LEFT$": true, "RIGHT$": true, "MID$": true,
+	"TIME$": true, "DATE$": true, "VERSION$": true, "PEEK": true, "FRAC": true, "ASIN": true, "ASN": true,
+	"ACOS": true, "ACS": true, "LN": true,
 }
 
 func (bi *Interpreter) callFunc(name string, a []Value) Value {
@@ -1300,7 +1352,43 @@ func (bi *Interpreter) callFunc(name string, a []Value) Value {
 		if n(0) <= 0 {
 			fail("BAD ARGUMENT")
 		}
+		return numV(math.Log10(n(0))) // LOG = base 10, LN = natural
+	case "LN":
+		argc(1)
+		if n(0) <= 0 {
+			fail("BAD ARGUMENT")
+		}
 		return numV(math.Log(n(0)))
+	case "FRAC":
+		argc(1)
+		return numV(n(0) - math.Trunc(n(0)))
+	case "ASIN", "ASN":
+		argc(1)
+		if n(0) < -1 || n(0) > 1 {
+			fail("BAD ARGUMENT")
+		}
+		return numV(math.Asin(n(0)))
+	case "ACOS", "ACS":
+		argc(1)
+		if n(0) < -1 || n(0) > 1 {
+			fail("BAD ARGUMENT")
+		}
+		return numV(math.Acos(n(0)))
+	case "PEEK":
+		argc(1)
+		return numV(float64(bi.peek(int(n(0)))))
+	case "VERSION$":
+		argc(0)
+		if bi.versionFunc == nil {
+			return strV("")
+		}
+		return strV(bi.versionFunc())
+	case "TIME$":
+		argc(0)
+		return strV(time.Now().Format("15:04:05"))
+	case "DATE$":
+		argc(0)
+		return strV(time.Now().Format("02/01/2006")) // JJ/MM/AAAA
 	case "LEN":
 		argc(1)
 		return numV(float64(len([]rune(s(0)))))
@@ -1427,15 +1515,22 @@ func splitKeyword(stmt string) (string, string) {
 }
 
 // splitStatements splits a line on ':' (outside quotes). REM swallows the rest.
+// A bare identifier followed by ':' is a label and is returned as labelMark+NAME.
 func splitStatements(line string) []string {
 	var out []string
 	var cur strings.Builder
 	inQ := false
-	flush := func() {
-		if t := strings.TrimSpace(cur.String()); t != "" {
-			out = append(out, t)
-		}
+	flush := func(colon bool) {
+		t := strings.TrimSpace(cur.String())
 		cur.Reset()
+		if t == "" {
+			return
+		}
+		if colon && isLabelName(t) {
+			out = append(out, labelMark+t)
+			return
+		}
+		out = append(out, t)
 	}
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -1443,7 +1538,7 @@ func splitStatements(line string) []string {
 			inQ = !inQ
 		}
 		if !inQ && c == ':' {
-			flush()
+			flush(true)
 			continue
 		}
 		cur.WriteByte(c)
@@ -1452,7 +1547,7 @@ func splitStatements(line string) []string {
 			break
 		}
 	}
-	flush()
+	flush(false)
 	return out
 }
 
@@ -1506,3 +1601,364 @@ func parseDataItems(rest string) []Value {
 	push()
 	return items
 }
+
+// *********************************************************************************
+// Functions that may be written without parentheses
+// *********************************************************************************
+var noParenFuncs = map[string]bool{"PI": true, "RND": true, "TIMER": true, "TIME$": true, "DATE$": true, "VERSION$": true}
+
+// *********************************************************************************
+// PRINT USING "format"; value [; value ...]
+//   #  digit position        .  decimal point      ,  thousands separator
+//   +  (before a field) always show the sign
+//   &  string field (one & per character, left-justified, truncated)
+//   any other character is printed as is
+// *********************************************************************************
+type useSeg struct {
+	kind        byte // 'l' literal, 'n' numeric field, 's' string field
+	text        string
+	width, dec  int
+	comma, plus bool
+}
+
+func (bi *Interpreter) doPrintUsing(p *parser) {
+	f := p.parseExpr()
+	if !f.IsStr {
+		fail("TYPE MISMATCH")
+	}
+	if !p.accept(';') {
+		p.accept(',')
+	}
+	var vals []Value
+	newline := true
+	for !p.eof() {
+		vals = append(vals, p.parseExpr())
+		newline = true
+		if p.accept(';') || p.accept(',') {
+			newline = false
+		} else {
+			break
+		}
+	}
+	p.expectEnd()
+	bi.write(formatUsing(parseUsing(f.S), vals))
+	if newline {
+		bi.newline()
+	}
+}
+
+func startsNumField(r []rune, i int) bool {
+	if i < len(r) && r[i] == '+' {
+		i++
+	}
+	if i >= len(r) {
+		return false
+	}
+	return r[i] == '#' || (r[i] == '.' && i+1 < len(r) && r[i+1] == '#')
+}
+
+func parseUsing(f string) []useSeg {
+	r := []rune(f)
+	var segs []useSeg
+	var lit []rune
+	flush := func() {
+		if len(lit) > 0 {
+			segs = append(segs, useSeg{kind: 'l', text: string(lit)})
+			lit = nil
+		}
+	}
+	for i := 0; i < len(r); {
+		switch {
+		case r[i] == '&':
+			j := i
+			for j < len(r) && r[j] == '&' {
+				j++
+			}
+			flush()
+			segs = append(segs, useSeg{kind: 's', width: j - i})
+			i = j
+		case startsNumField(r, i):
+			flush()
+			seg := useSeg{kind: 'n'}
+			j := i
+			if r[j] == '+' {
+				seg.plus = true
+				j++
+			}
+			seenDot := false
+			for j < len(r) {
+				if r[j] == '#' {
+					if seenDot {
+						seg.dec++
+					}
+					j++
+				} else if r[j] == ',' {
+					seg.comma = true
+					j++
+				} else if r[j] == '.' && !seenDot && j+1 < len(r) && r[j+1] == '#' {
+					seenDot = true
+					j++
+				} else {
+					break
+				}
+			}
+			seg.width = j - i
+			segs = append(segs, seg)
+			i = j
+		default:
+			lit = append(lit, r[i])
+			i++
+		}
+	}
+	flush()
+	return segs
+}
+
+func formatUsing(segs []useSeg, vals []Value) string {
+	var out strings.Builder
+	if len(vals) == 0 {
+		for _, s := range segs {
+			if s.kind == 'l' {
+				out.WriteString(s.text)
+			}
+		}
+		return out.String()
+	}
+	vi := 0
+	for vi < len(vals) { // the format is reused while values remain
+		used := false
+		for _, s := range segs {
+			if s.kind == 'l' {
+				out.WriteString(s.text)
+				continue
+			}
+			if vi >= len(vals) {
+				break
+			}
+			out.WriteString(formatField(s, vals[vi]))
+			vi++
+			used = true
+		}
+		if !used {
+			break
+		}
+	}
+	return out.String()
+}
+
+func formatField(s useSeg, v Value) string {
+	if s.kind == 's' {
+		if !v.IsStr {
+			fail("TYPE MISMATCH")
+		}
+		r := []rune(v.S)
+		if len(r) > s.width {
+			r = r[:s.width]
+		}
+		return string(r) + strings.Repeat(" ", s.width-len(r))
+	}
+	if v.IsStr {
+		fail("TYPE MISMATCH")
+	}
+	digits := strconv.FormatFloat(math.Abs(v.N), 'f', s.dec, 64)
+	neg := v.N < 0 && strings.Trim(digits, "0.") != "" // no "-0.00"
+	if s.comma {
+		digits = groupThousands(digits)
+	}
+	switch {
+	case neg:
+		digits = "-" + digits
+	case s.plus:
+		digits = "+" + digits
+	}
+	n := len([]rune(digits))
+	if n > s.width {
+		return "%" + digits // overflow
+	}
+	return strings.Repeat(" ", s.width-n) + digits
+}
+
+func groupThousands(s string) string {
+	intPart, frac := s, ""
+	if i := strings.Index(s, "."); i >= 0 {
+		intPart, frac = s[:i], s[i:]
+	}
+	var b strings.Builder
+	for i, c := range intPart {
+		if i > 0 && (len(intPart)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	return b.String() + frac
+}
+
+// *********************************************************************************
+// Labels :  MYLABEL:  (on a numbered line)  ->  GOTO MYLABEL / GOSUB MYLABEL / RUN MYLABEL
+// *********************************************************************************
+const labelMark = "\x01" // internal marker, cannot be typed on the keyboard
+
+type labelPos struct{ li, si int }
+
+// words that can never be a label name
+var reservedWords = map[string]bool{
+	"REM": true, "DATA": true, "LET": true, "PRINT": true, "INPUT": true, "IF": true,
+	"GOTO": true, "GOSUB": true, "RETURN": true, "FOR": true, "NEXT": true, "END": true,
+	"STOP": true, "DIM": true, "READ": true, "RESTORE": true, "CLS": true, "RUN": true,
+	"LIST": true, "NEW": true, "CLR": true, "CLEAR": true, "SAVE": true, "LOAD": true,
+	"FILES": true, "CAT": true, "PAUSE": true, "DELAY": true, "BEEP": true, "DEFKEY": true,
+	"OFF": true, "RANDOMIZE": true, "HELP": true, "AUTO": true, "POKE": true, "RESET": true,
+	"TO": true, "STEP": true, "THEN": true, "ELSE": true, "AND": true, "OR": true,
+	"NOT": true, "MOD": true, "USING": true, "TAB": true,
+}
+
+// isLabelName : letters, digits and '_' (starting with a letter), not a keyword/function
+func isLabelName(t string) bool {
+	if t == "" || !isLetter(t[0]) || reservedWords[t] || funcNames[t] {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		if !isLetter(t[i]) && !(t[i] >= '0' && t[i] <= '9') && t[i] != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func stripLabels(stmts []string) []string {
+	var out []string
+	for _, st := range stmts {
+		if !strings.HasPrefix(st, labelMark) {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// resolve turns a GOTO / GOSUB / RUN target (label, line number or numeric
+// expression) into a position (line index, statement index)
+func (bi *Interpreter) resolve(t string) (int, int) {
+	t = strings.TrimSpace(t)
+	if isLabelName(t) {
+		if pos, ok := bi.labels[t]; ok {
+			return pos.li, pos.si
+		}
+		if _, isVar := bi.vars[t]; !isVar { // a numeric variable is still a valid computed target
+			fail("NO LABEL " + t)
+		}
+	}
+	n := int(bi.evalNum(t))
+	idx, ok := bi.index[n]
+	if !ok {
+		fail(fmt.Sprintf("NO LINE %d", n))
+	}
+	return idx, 0
+}
+
+// *********************************************************************************
+// AUTO [start][,step] : automatic line numbering (defaults 10,10)
+// The LCD side (hardware.go) pre-fills the input line with AutoPrefix().
+// BRK / ESC call StopAuto(); an unnumbered line also ends the mode.
+// *********************************************************************************
+func (bi *Interpreter) doAuto(rest string) {
+	start, step := 10, 10
+	p := newParser(bi, rest)
+	if !p.eof() && p.peek() != ',' {
+		start = int(numOf(p.parseExpr()))
+	}
+	if p.accept(',') {
+		step = int(numOf(p.parseExpr()))
+	}
+	p.expectEnd()
+	if start < 1 || start > 65535 || step < 1 {
+		fail("BAD ARGUMENT")
+	}
+	bi.autoNext, bi.autoStep = start, step
+	bi.autoOn.Store(true)
+}
+
+func (bi *Interpreter) autoAdvance(n int) {
+	bi.autoNext = n + bi.autoStep
+	if bi.autoNext > 65535 {
+		bi.autoOn.Store(false)
+	}
+}
+
+// AutoPrefix returns the text to pre-fill on the input line ("20 ") when AUTO is on
+func (bi *Interpreter) AutoPrefix() (string, bool) {
+	if !bi.autoOn.Load() {
+		return "", false
+	}
+	return fmt.Sprintf("%d ", bi.autoNext), true
+}
+
+// StopAuto leaves AUTO mode; returns true if it was active
+func (bi *Interpreter) StopAuto() bool { return bi.autoOn.Swap(false) }
+
+// *********************************************************************************
+// Pseudo memory : PEEK(addr) / POKE addr,value[,value...]
+// The address space (0..65535) is a table of regions; each region is backed by
+// callbacks, so a region can be the LCD screen, a machine parameter, etc.
+// *********************************************************************************
+type memRegion struct {
+	base, size int
+	read       func(off int) byte
+	write      func(off int, v byte)
+}
+
+// MapMemory declares a region [base, base+size). read/write receive the offset
+// inside the region. Regions must not overlap.
+func (bi *Interpreter) MapMemory(base, size int, read func(off int) byte, write func(off int, v byte)) {
+	bi.regions = append(bi.regions, memRegion{base, size, read, write})
+}
+
+func (bi *Interpreter) region(addr int) (*memRegion, int) {
+	for i := range bi.regions {
+		r := &bi.regions[i]
+		if addr >= r.base && addr < r.base+r.size {
+			return r, addr - r.base
+		}
+	}
+	fail("BAD ADDRESS")
+	return nil, 0
+}
+
+func (bi *Interpreter) peek(addr int) byte {
+	r, off := bi.region(addr)
+	if r.read == nil {
+		return 0
+	}
+	return r.read(off)
+}
+
+func (bi *Interpreter) poke(addr int, v byte) {
+	r, off := bi.region(addr)
+	if r.write != nil {
+		r.write(off, v)
+	}
+}
+
+// POKE addr, v1 [, v2 ...] : consecutive addresses
+func (bi *Interpreter) doPoke(rest string) {
+	p := newParser(bi, rest)
+	addr := int(numOf(p.parseExpr()))
+	if !p.accept(',') {
+		fail("SYNTAX ERROR")
+	}
+	for {
+		v := numOf(p.parseExpr())
+		if v < 0 || v > 255 {
+			fail("BAD ARGUMENT")
+		}
+		bi.poke(addr, byte(int(v)))
+		addr++
+		if !p.accept(',') {
+			break
+		}
+	}
+	p.expectEnd()
+}
+
+// OnReset registers a function called by the RESET statement
+// (each group of machine parameters registers its own).
+func (bi *Interpreter) OnReset(f func()) { bi.resetHooks = append(bi.resetHooks, f) }

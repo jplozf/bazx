@@ -32,6 +32,19 @@ const (
 	fkeyEnter     = "_"
 )
 
+// Premier octet des paramètres : juste après la zone écran
+const paramBase = screenBase + displayRows*displayCols
+
+// Style du texte de l'afficheur (remplacé quand FG_x change, sous h.mu)
+var lcdFG = &widget.CustomTextGridStyle{FGColor: ColorLCDText}
+
+func defaultLCD() [6]byte {
+	return [6]byte{
+		ColorLCDGreen.R, ColorLCDGreen.G, ColorLCDGreen.B,
+		ColorLCDText.R, ColorLCDText.G, ColorLCDText.B,
+	}
+}
+
 // On-screen SHIFT layer (physical keyboard types these characters directly)
 var shiftMap = map[string]string{
 	"/": "?", "*": "^", "-": "_", "+": "@", "=": "'",
@@ -54,6 +67,129 @@ type keyDef struct {
 type keyTheme struct {
 	fyne.Theme
 	button color.Color
+}
+
+// Pseudo-adresse de la zone écran : displayRows x displayCols octets
+const screenBase = 16384
+
+// MapMemory : déclare la zone écran dans la mémoire du BASIC (appelée par main)
+func (h *HandheldComputer) mapMemory() {
+	h.interpreter.MapMemory(screenBase, displayRows*displayCols, h.peekScreen, h.pokeScreen)
+	h.interpreter.MapMemory(paramBase, len(h.lcd), h.readParam, h.writeParam)
+	h.interpreter.OnReset(h.resetParams) // BASIC "RESET"
+}
+
+func (h *HandheldComputer) readParam(off int) byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lcd[off]
+}
+
+func (h *HandheldComputer) writeParam(off int, v byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lcd[off] = v
+	h.applyColorsLocked()
+}
+
+// resetParams : BASIC "RESET" -> toutes les valeurs initiales
+func (h *HandheldComputer) resetParams() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lcd = defaultLCD()
+	h.applyColorsLocked()
+}
+
+// applyColorsLocked applique les couleurs : fond, texte et curseur (vidéo inversée)
+func (h *HandheldComputer) applyColorsLocked() {
+	bg := color.NRGBA{R: h.lcd[0], G: h.lcd[1], B: h.lcd[2], A: 0xFF}
+	fg := color.NRGBA{R: h.lcd[3], G: h.lcd[4], B: h.lcd[5], A: 0xFF}
+	lcdFG = &widget.CustomTextGridStyle{FGColor: fg}
+	cursorStyle = &widget.CustomTextGridStyle{FGColor: bg, BGColor: fg}
+	if rect := h.lcdBg; rect != nil {
+		fyne.Do(func() {
+			rect.FillColor = bg
+			rect.Refresh()
+		})
+	}
+	h.refreshLocked()
+}
+
+// historyRowLocked : texte de la ligne de sortie r (0..3) actuellement affichée
+func (h *HandheldComputer) historyRowLocked(r int) string {
+	idx := len(h.history) - h.scroll - (displayRows - 1) + r
+	if idx >= 0 && idx < len(h.history) {
+		return h.history[idx]
+	}
+	return ""
+}
+
+// inputViewLocked : ligne de saisie complète, début visible et longueur du prompt
+func (h *HandheldComputer) inputViewLocked() (full []rune, start, promptLen int) {
+	full = []rune(h.prompt + string(h.input))
+	promptLen = utf8.RuneCountInString(h.prompt)
+	if cpos := promptLen + h.cursor; cpos >= displayCols {
+		start = cpos - displayCols + 1
+	}
+	return
+}
+
+func runeToByte(r rune) byte {
+	if r < 256 {
+		return byte(r)
+	}
+	return '?'
+}
+
+// peekScreen : octet à la position off (= ligne*displayCols + colonne)
+func (h *HandheldComputer) peekScreen(off int) byte {
+	r, c := off/displayCols, off%displayCols
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var line []rune
+	if r < displayRows-1 {
+		line = []rune(h.historyRowLocked(r))
+	} else if full, start, _ := h.inputViewLocked(); start <= len(full) {
+		line = full[start:]
+	}
+	if c < len(line) {
+		return runeToByte(line[c])
+	}
+	return ' '
+}
+
+// pokeScreen : écrit le caractère de code v à la position off
+func (h *HandheldComputer) pokeScreen(off int, v byte) {
+	r, c := off/displayCols, off%displayCols
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if r < displayRows-1 { // lignes de sortie : modifie l'historique
+		idx := len(h.history) - h.scroll - (displayRows - 1) + r
+		if idx < 0 { // lignes vides au-dessus de la plus ancienne : on les crée
+			h.history = append(make([]string, -idx), h.history...)
+			idx = 0
+		}
+		line := []rune(h.history[idx])
+		for len(line) <= c {
+			line = append(line, ' ')
+		}
+		line[c] = rune(v)
+		h.history[idx] = string(line)
+	} else { // ligne de saisie : modifie le texte en cours de saisie (pas le prompt)
+		_, start, promptLen := h.inputViewLocked()
+		if i := start + c - promptLen; i >= 0 {
+			for len(h.input) <= i {
+				if len(h.input) >= maxInputLen {
+					return
+				}
+				h.input = append(h.input, ' ')
+			}
+			h.input[i] = rune(v)
+		}
+	}
+	h.refreshLocked()
 }
 
 func (t *keyTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
@@ -144,6 +280,8 @@ type HandheldComputer struct {
     shiftBtn    *widget.Button
     labelsShift bool           // état SHIFT actuellement affiché sur le clavier
     
+    lcdBg *canvas.Rectangle // fond de l'afficheur
+	lcd   [6]byte           // BG_R, BG_G, BG_B, FG_R, FG_G, FG_B
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -190,7 +328,11 @@ func makeCells(text string, cursorCol int) []widget.TextGridCell {
 		cells[i].Rune = ' '
 		if i < len(r) {
 			cells[i].Rune = r[i]
+			if r[i] < 32 || (r[i] >= 127 && r[i] < 160) {
+				cells[i].Rune = ' ' // code de contrôle : affiché vide, conservé en mémoire
+			}
 		}
+		cells[i].Style = lcdFG
 		if i == cursorCol {
 			cells[i].Style = cursorStyle
 		}
@@ -569,8 +711,14 @@ func (h *HandheldComputer) command(text string) {
 
 	go func() {
 		h.interpreter.ProcessLine(text)
+		prefix, auto := h.interpreter.AutoPrefix()
+	
 		h.mu.Lock()
 		h.busy = false
+		if auto && len(h.input) == 0 { // ne touche pas à ce que tu as déjà tapé
+			h.input = []rune(prefix)
+			h.cursor = len(h.input)
+		}
 		h.refreshLocked()
 		h.mu.Unlock()
 	}()
@@ -579,15 +727,22 @@ func (h *HandheldComputer) command(text string) {
 // handleBreak : BRK key (stops the program, aborts a pending INPUT)
 func (h *HandheldComputer) handleBreak() {
 	h.interpreter.Break()
+	wasAuto := h.interpreter.StopAuto()
+
 	h.mu.Lock()
 	ch := h.inCh
 	if ch != nil {
 		h.inCh = nil
 		h.prompt = defaultPrompt
 		h.input, h.cursor = nil, 0
-		h.refreshLocked()
 	}
+	// AUTO arrêté : on retire le numéro de ligne pré-rempli
+	if wasAuto && strings.Trim(string(h.input), "0123456789 ") == "" {
+		h.input, h.cursor = nil, 0
+	}
+	h.refreshLocked()
 	h.mu.Unlock()
+
 	if ch != nil {
 		ch <- inputResult{abort: true}
 	}
@@ -603,6 +758,8 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 
 	// Classic greenish LCD background overlay
 	lcdBg := canvas.NewRectangle(theme.Color(theme.ColorNameDisabled))
+	h.lcdBg = lcdBg
+	h.lcd = defaultLCD()
 	lcdContainer := container.NewStack(
 		lcdBg,
 		container.NewPadded(h.screenText),
