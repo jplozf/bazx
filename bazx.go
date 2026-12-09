@@ -54,6 +54,7 @@ func main() {
     }
     w.Resize(fyne.NewSize(width, w.Content().MinSize().Height))
     w.SetFixedSize(true)
+    w.SetOnClosed(func() { hc.saveMemory() })
 	hc.interpreter = NewInterpreter(hc.PrintToScreen)
 	hc.interpreter.SetInputFunc(hc.readInput)
 	hc.interpreter.SetClearFunc(hc.ClearScreen)
@@ -66,6 +67,7 @@ func main() {
 	hc.mapMemory()
 
 	hc.initDisplay()
+	hc.restoreMemory()	
 
 	// Physical keyboard: same path as the on-screen keys
 	w.Canvas().SetOnTypedRune(func(r rune) {

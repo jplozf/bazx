@@ -178,6 +178,9 @@ func (h *HandheldComputer) pokeScreen(off int, v byte) {
 			idx = 0
 		}
 		line := []rune(h.history[idx])
+		if v == ' ' && c >= len(line) {
+			return
+		}
 		for len(line) <= c {
 			line = append(line, ' ')
 		}
@@ -186,6 +189,9 @@ func (h *HandheldComputer) pokeScreen(off int, v byte) {
 	} else { // ligne de saisie : modifie le texte en cours de saisie (pas le prompt)
 		_, start, promptLen := h.inputViewLocked()
 		if i := start + c - promptLen; i >= 0 {
+			if v == ' ' && i >= len(h.input) {
+				return
+			}
 			for len(h.input) <= i {
 				if len(h.input) >= maxInputLen {
 					return
@@ -290,6 +296,7 @@ type HandheldComputer struct {
 	lcd   [6]byte           // BG_R, BG_G, BG_B, FG_R, FG_G, FG_B
 	kbBox   *fyne.Container // zone du clavier (masquée par LCD_ONLY_FLAG)
 	lcdOnly byte            // valeur de LCD_ONLY_FLAG
+	noRefresh bool // suspend les redessins pendant la restauration de la mémoire
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -370,7 +377,7 @@ func (h *HandheldComputer) pressCmd(label, cmd string) {
 // The rows are computed here, then applied in the Fyne UI thread (fyne.Do),
 // because the BASIC runs in its own goroutine.
 func (h *HandheldComputer) refreshLocked() {
-	if h.screenText == nil {
+	if h.screenText == nil || h.noRefresh {
 		return
 	}
 	outRows := displayRows - 1

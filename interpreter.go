@@ -38,6 +38,17 @@ type Value struct {
 	IsStr bool
 }
 
+// programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
+// du répertoire de lancement
+var programDir = defaultProgramDir()
+
+func defaultProgramDir() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".bazx", "programs")
+	}
+	return "programs"
+}
+
 func numV(n float64) Value { return Value{N: n} }
 func strV(s string) Value  { return Value{S: s, IsStr: true} }
 func boolV(b bool) Value {
@@ -103,17 +114,6 @@ type Interpreter struct {
 	out        string // pending (not yet printed) output line
 	brk        atomic.Bool
 	rng        *rand.Rand
-}
-
-// programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
-// du répertoire de lancement
-var programDir = defaultProgramDir()
-
-func defaultProgramDir() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".bazx", "programs")
-	}
-	return "programs"
 }
 
 // *********************************************************************************
@@ -2012,6 +2012,51 @@ func (bi *Interpreter) throttle() {
 		d -= step
 		if bi.brk.Load() {
 			return // execLoop reports BREAK at the next statement
+		}
+	}
+}
+
+// *********************************************************************************
+// Save / restore the whole pseudo memory (screen + parameters)
+// *********************************************************************************
+
+// MemChunk : the bytes of one memory region (JSON: Data is base64)
+type MemChunk struct {
+	Base int    `json:"base"`
+	Data []byte `json:"data"`
+}
+
+// SnapshotMemory reads every mapped region through its read callback
+func (bi *Interpreter) SnapshotMemory() []MemChunk {
+	var out []MemChunk
+	for _, r := range bi.regions {
+		if r.read == nil {
+			continue
+		}
+		data := make([]byte, r.size)
+		for i := range data {
+			data[i] = r.read(i)
+		}
+		out = append(out, MemChunk{Base: r.base, Data: data})
+	}
+	return out
+}
+
+// RestoreMemory writes saved bytes back through the write callbacks.
+// Addresses that are no longer mapped are ignored (the layout may evolve).
+func (bi *Interpreter) RestoreMemory(chunks []MemChunk) {
+	for _, c := range chunks {
+		for i, b := range c.Data {
+			addr := c.Base + i
+			for j := range bi.regions {
+				r := &bi.regions[j]
+				if addr >= r.base && addr < r.base+r.size {
+					if r.write != nil {
+						r.write(addr-r.base, b)
+					}
+					break
+				}
+			}
 		}
 	}
 }
