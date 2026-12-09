@@ -24,7 +24,6 @@ const (
 	maxStack   = 64     // max depth for GOSUB / FOR
 	listPage   = 4      // lines shown by LIST before "-MORE-"
 	zoneWidth  = 8      // PRINT "," tab zone
-	programDir = "programs"
 	progExt    = ".BAS"
 )
 
@@ -88,6 +87,7 @@ type Interpreter struct {
 	autoStep   int
 	regions    []memRegion // pseudo memory map (PEEK / POKE)
 	resetHooks []func()    // called by RESET
+	runDelay   atomic.Uint32 // RUN_DELAY: microseconds of delay after each statement
 	defKeyFunc func(n int, text string, restore bool) // DEFKEY
 
 	// execution state
@@ -103,6 +103,17 @@ type Interpreter struct {
 	out        string // pending (not yet printed) output line
 	brk        atomic.Bool
 	rng        *rand.Rand
+}
+
+// programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
+// du répertoire de lancement
+var programDir = defaultProgramDir()
+
+func defaultProgramDir() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".bazx", "programs")
+	}
+	return "programs"
 }
 
 // *********************************************************************************
@@ -261,6 +272,7 @@ func (bi *Interpreter) execLoop() {
 			bi.report(msg, pl.num)
 			return
 		}
+		bi.throttle()
 	}
 }
 
@@ -1962,3 +1974,44 @@ func (bi *Interpreter) doPoke(rest string) {
 // OnReset registers a function called by the RESET statement
 // (each group of machine parameters registers its own).
 func (bi *Interpreter) OnReset(f func()) { bi.resetHooks = append(bi.resetHooks, f) }
+
+// *********************************************************************************
+// RUN_DELAY : slows the interpreter down (vintage speed)
+// 16-bit value HI*256+LO = microseconds waited after every statement (0 = full speed)
+// Mapped in memory by hardware.go (RUN_DELAY_HI, RUN_DELAY_LO).
+// *********************************************************************************
+func (bi *Interpreter) ReadRunDelay(off int) byte {
+	v := bi.runDelay.Load()
+	if off == 0 {
+		return byte(v >> 8) // RUN_DELAY_HI
+	}
+	return byte(v) // RUN_DELAY_LO
+}
+
+func (bi *Interpreter) WriteRunDelay(off int, b byte) {
+	v := bi.runDelay.Load()
+	if off == 0 {
+		v = uint32(b)<<8 | v&0x00FF
+	} else {
+		v = v&0xFF00 | uint32(b)
+	}
+	bi.runDelay.Store(v)
+}
+
+func (bi *Interpreter) ResetRunDelay() { bi.runDelay.Store(0) }
+
+// throttle waits RUN_DELAY microseconds (BRK interrupts long waits)
+func (bi *Interpreter) throttle() {
+	d := time.Duration(bi.runDelay.Load()) * time.Microsecond
+	for d > 0 {
+		step := d
+		if step > 10*time.Millisecond {
+			step = 10 * time.Millisecond
+		}
+		time.Sleep(step)
+		d -= step
+		if bi.brk.Load() {
+			return // execLoop reports BREAK at the next statement
+		}
+	}
+}

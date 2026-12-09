@@ -32,8 +32,12 @@ const (
 	fkeyEnter     = "_"
 )
 
+// Pseudo-adresse de la zone écran : displayRows x displayCols octets
+const screenBase = 16384
 // Premier octet des paramètres : juste après la zone écran
 const paramBase = screenBase + displayRows*displayCols
+// LCD_ONLY_FLAG : après 6 octets de couleurs et 2 octets RUN_DELAY
+const lcdOnlyAddr = paramBase + 8
 
 // Style du texte de l'afficheur (remplacé quand FG_x change, sous h.mu)
 var lcdFG = &widget.CustomTextGridStyle{FGColor: ColorLCDText}
@@ -69,14 +73,16 @@ type keyTheme struct {
 	button color.Color
 }
 
-// Pseudo-adresse de la zone écran : displayRows x displayCols octets
-const screenBase = 16384
 
 // MapMemory : déclare la zone écran dans la mémoire du BASIC (appelée par main)
 func (h *HandheldComputer) mapMemory() {
 	h.interpreter.MapMemory(screenBase, displayRows*displayCols, h.peekScreen, h.pokeScreen)
 	h.interpreter.MapMemory(paramBase, len(h.lcd), h.readParam, h.writeParam)
 	h.interpreter.OnReset(h.resetParams) // BASIC "RESET"
+	h.interpreter.MapMemory(paramBase+len(h.lcd), 2, h.interpreter.ReadRunDelay, h.interpreter.WriteRunDelay)
+	h.interpreter.OnReset(h.interpreter.ResetRunDelay) // RESET remet aussi la vitesse maximale
+	h.interpreter.MapMemory(lcdOnlyAddr, 1, h.readLCDOnly, h.writeLCDOnly)
+	h.interpreter.OnReset(h.resetLCDOnly) // RESET réaffiche le clavier
 }
 
 func (h *HandheldComputer) readParam(off int) byte {
@@ -282,6 +288,8 @@ type HandheldComputer struct {
     
     lcdBg *canvas.Rectangle // fond de l'afficheur
 	lcd   [6]byte           // BG_R, BG_G, BG_B, FG_R, FG_G, FG_B
+	kbBox   *fyne.Container // zone du clavier (masquée par LCD_ONLY_FLAG)
+	lcdOnly byte            // valeur de LCD_ONLY_FLAG
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -774,12 +782,13 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	keyboard := h.buildKeyboard()
 
 	// Overall chassis layout
+	h.kbBox = container.NewPadded(keyboard)
 	chassis := container.NewBorder(
 		topSection,
 		nil, nil, nil,
-		container.NewPadded(keyboard),
+		h.kbBox,
 	)
-
+	
 	return container.NewPadded(chassis)
 }
 
@@ -917,4 +926,44 @@ func fkeyLabel(i int, text string) string {
 		l = string(r[:maxFKeyLabel-1]) + "…"
 	}
 	return l
+}
+
+func (h *HandheldComputer) readLCDOnly(off int) byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lcdOnly
+}
+
+func (h *HandheldComputer) writeLCDOnly(off int, v byte) {
+	h.mu.Lock()
+	changed := (v != 0) != (h.lcdOnly != 0)
+	h.lcdOnly = v
+	h.mu.Unlock()
+	if changed {
+		h.applyLCDOnly(v != 0)
+	}
+}
+
+// resetLCDOnly : BASIC "RESET"
+func (h *HandheldComputer) resetLCDOnly() { h.writeLCDOnly(0, 0) }
+
+// applyLCDOnly masque ou réaffiche le clavier et ajuste la hauteur de la fenêtre
+func (h *HandheldComputer) applyLCDOnly(hide bool) {
+	box, w := h.kbBox, h.window
+	if box == nil || w == nil {
+		return
+	}
+	fyne.Do(func() {
+		width := w.Canvas().Size().Width
+		if hide {
+			box.Hide()
+		} else {
+			box.Show()
+		}
+		// une fenêtre à taille fixe ne se redimensionne pas toujours par code :
+		// on lève la contrainte le temps du changement
+		w.SetFixedSize(false)
+		w.Resize(fyne.NewSize(width, w.Content().MinSize().Height))
+		w.SetFixedSize(true)
+	})
 }
