@@ -27,17 +27,6 @@ const (
 	progExt    = ".BAS"
 )
 
-// *********************************************************************************
-// TYPES
-// *********************************************************************************
-
-// Value is either a number or a string
-type Value struct {
-	N     float64
-	S     string
-	IsStr bool
-}
-
 // programDir : dossier des programmes (SAVE / LOAD / FILES), indépendant
 // du répertoire de lancement
 var programDir = defaultProgramDir()
@@ -47,6 +36,17 @@ func defaultProgramDir() string {
 		return filepath.Join(home, ".bazx", "programs")
 	}
 	return "programs"
+}
+
+// *********************************************************************************
+// TYPES
+// *********************************************************************************
+
+// Value is either a number or a string
+type Value struct {
+	N     float64
+	S     string
+	IsStr bool
 }
 
 func numV(n float64) Value { return Value{N: n} }
@@ -99,6 +99,7 @@ type Interpreter struct {
 	regions    []memRegion // pseudo memory map (PEEK / POKE)
 	resetHooks []func()    // called by RESET
 	runDelay   atomic.Uint32 // RUN_DELAY: microseconds of delay after each statement
+	ansBits    atomic.Uint64 // ANS : last numeric result (float64 bits)
 	defKeyFunc func(n int, text string, restore bool) // DEFKEY
 
 	// execution state
@@ -423,6 +424,12 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.doLoad(rest)
 	case "FILES", "CAT":
 		bi.doFiles()
+	case "ANS": // recalls the last result on the screen
+		if strings.TrimSpace(rest) != "" {
+			fail("SYNTAX ERROR")
+		}
+		bi.write(formatNum(bi.lastAns()))
+		bi.newline()
 	case "RESET":
 		for _, f := range bi.resetHooks {
 			f()
@@ -452,7 +459,7 @@ func (bi *Interpreter) exec(stmt string) {
 			"GOTO GOSUB RETURN FOR NEXT",
 			"DIM READ DATA RESTORE REM",
 			"CLS BEEP DEFKEY PAUSE DELAY END STOP",
-			"RANDOMIZE OFF PEEK POKE RESET",
+			"RANDOMIZE OFF PEEK POKE RESET ANS",
 		} {
 			bi.printFunc(l)
 		}
@@ -504,6 +511,7 @@ func (bi *Interpreter) doAssign(rest string) {
 	}
 	v := p.parseExpr()
 	p.expectEnd()
+	bi.setAns(v)
 	bi.setVar(name, idx, has, v)
 }
 
@@ -528,7 +536,9 @@ func (bi *Interpreter) doPrint(rest string) {
 			p.expect(')')
 			bi.padTo(n)
 		default:
-			bi.write(formatValue(p.parseExpr()))
+			v := p.parseExpr()
+			bi.setAns(v)
+			bi.write(formatValue(v))
 		}
 	}
 	if newline {
@@ -1292,7 +1302,7 @@ var funcNames = map[string]bool{
 	"SQR": true, "SIN": true, "COS": true, "TAN": true, "ATN": true, "EXP": true,
 	"LOG": true, "LEN": true, "ASC": true, "VAL": true, "CHR$": true, "STR$": true,
 	"LEFT$": true, "RIGHT$": true, "MID$": true,
-	"TIME$": true, "DATE$": true, "VERSION$": true, "PEEK": true, "FRAC": true, "ASIN": true, "ASN": true,
+	"TIME$": true, "DATE$": true, "VERSION$": true, "PEEK": true, "ANS": true, "FRAC": true, "ASIN": true, "ASN": true,
 	"ACOS": true, "ACS": true, "LN": true,
 }
 
@@ -1386,6 +1396,9 @@ func (bi *Interpreter) callFunc(name string, a []Value) Value {
 			fail("BAD ARGUMENT")
 		}
 		return numV(math.Acos(n(0)))
+	case "ANS":
+		argc(0)
+		return numV(bi.lastAns())
 	case "PEEK":
 		argc(1)
 		return numV(float64(bi.peek(int(n(0)))))
@@ -1617,7 +1630,7 @@ func parseDataItems(rest string) []Value {
 // *********************************************************************************
 // Functions that may be written without parentheses
 // *********************************************************************************
-var noParenFuncs = map[string]bool{"PI": true, "RND": true, "TIMER": true, "TIME$": true, "DATE$": true, "VERSION$": true}
+var noParenFuncs = map[string]bool{"PI": true, "RND": true, "TIMER": true, "TIME$": true, "DATE$": true, "VERSION$": true, "ANS": true}
 
 // *********************************************************************************
 // PRINT USING "format"; value [; value ...]
@@ -1654,6 +1667,9 @@ func (bi *Interpreter) doPrintUsing(p *parser) {
 	}
 	p.expectEnd()
 	bi.write(formatUsing(parseUsing(f.S), vals))
+	if n := len(vals); n > 0 {
+		bi.setAns(vals[n-1])
+	}
 	if newline {
 		bi.newline()
 	}
@@ -2060,3 +2076,29 @@ func (bi *Interpreter) RestoreMemory(chunks []MemChunk) {
 		}
 	}
 }
+
+// *********************************************************************************
+// ANS : last numeric result (set by PRINT, PRINT USING and assignments)
+// Stored as the 8 bytes of a float64 so that it lives in the pseudo memory
+// (ANS_0..ANS_7, most significant byte first) and is saved/restored with it.
+// *********************************************************************************
+func (bi *Interpreter) setAns(v Value) {
+	if !v.IsStr {
+		bi.ansBits.Store(math.Float64bits(v.N))
+	}
+}
+
+func (bi *Interpreter) lastAns() float64 { return math.Float64frombits(bi.ansBits.Load()) }
+
+func (bi *Interpreter) ReadAns(off int) byte {
+	return byte(bi.ansBits.Load() >> (8 * uint(7-off)))
+}
+
+func (bi *Interpreter) WriteAns(off int, b byte) {
+	shift := 8 * uint(7-off)
+	v := bi.ansBits.Load()
+	v = v&^(uint64(0xFF)<<shift) | uint64(b)<<shift
+	bi.ansBits.Store(v)
+}
+
+func (bi *Interpreter) ResetAns() { bi.ansBits.Store(0) }

@@ -38,6 +38,26 @@ const screenBase = 16384
 const paramBase = screenBase + displayRows*displayCols
 // LCD_ONLY_FLAG : après 6 octets de couleurs et 2 octets RUN_DELAY
 const lcdOnlyAddr = paramBase + 8
+// ANS : 8 octets (float64), après LCD_ONLY_FLAG
+const ansAddr = lcdOnlyAddr + 1
+
+// Octets système : après les 8 octets de ANS (16793 à 16800)
+const kbdBeepAddr = ansAddr + 8 // 16801
+
+const (
+	sysKbdBeep = iota // index dans h.sys
+	sysAutoOff
+	sysAutoLo
+	sysAutoHi
+)
+
+// Bip des touches
+const (
+	kbdBeepFreq = 1800 // Hz
+	kbdBeepMs   = 15   // ms
+)
+
+func defaultSys() [4]byte { return [4]byte{0, 0, 600 & 0xFF, 600 >> 8} }
 
 // Style du texte de l'afficheur (remplacé quand FG_x change, sous h.mu)
 var lcdFG = &widget.CustomTextGridStyle{FGColor: ColorLCDText}
@@ -83,6 +103,10 @@ func (h *HandheldComputer) mapMemory() {
 	h.interpreter.OnReset(h.interpreter.ResetRunDelay) // RESET remet aussi la vitesse maximale
 	h.interpreter.MapMemory(lcdOnlyAddr, 1, h.readLCDOnly, h.writeLCDOnly)
 	h.interpreter.OnReset(h.resetLCDOnly) // RESET réaffiche le clavier
+	h.interpreter.MapMemory(ansAddr, 8, h.interpreter.ReadAns, h.interpreter.WriteAns)
+	h.interpreter.OnReset(h.interpreter.ResetAns) // RESET remet ANS à 0
+	h.interpreter.MapMemory(kbdBeepAddr, len(h.sys), h.readSys, h.writeSys)
+	h.interpreter.OnReset(h.resetSys)
 }
 
 func (h *HandheldComputer) readParam(off int) byte {
@@ -297,6 +321,8 @@ type HandheldComputer struct {
 	kbBox   *fyne.Container // zone du clavier (masquée par LCD_ONLY_FLAG)
 	lcdOnly byte            // valeur de LCD_ONLY_FLAG
 	noRefresh bool // suspend les redessins pendant la restauration de la mémoire
+	sys     [4]byte   // KBD_BEEP_FLAG, AUTO_OFF_FLAG, AUTO_OFF_LO, AUTO_OFF_HI
+	lastAct time.Time // dernière activité (touche ou fin de commande)
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -496,6 +522,7 @@ func (h *HandheldComputer) readInput(prompt string) (string, bool) {
 // handleInput() : on-screen keys and physical keyboard
 // *********************************************************************************
 func (h *HandheldComputer) handleInput(key string) {
+	h.keyActivity()
 	switch key {
 	case "EXE":
 		h.handleEXE()
@@ -734,6 +761,7 @@ func (h *HandheldComputer) command(text string) {
 			h.input = []rune(prefix)
 			h.cursor = len(h.input)
 		}
+		h.lastAct = time.Now() // le décompte d'inactivité repart à la fin d'un programme
 		h.refreshLocked()
 		h.mu.Unlock()
 	}()
@@ -775,6 +803,7 @@ func (h *HandheldComputer) buildUI() fyne.CanvasObject {
 	lcdBg := canvas.NewRectangle(theme.Color(theme.ColorNameDisabled))
 	h.lcdBg = lcdBg
 	h.lcd = defaultLCD()
+	h.sys = defaultSys()
 	lcdContainer := container.NewStack(
 		lcdBg,
 		container.NewPadded(h.screenText),
@@ -973,4 +1002,60 @@ func (h *HandheldComputer) applyLCDOnly(hide bool) {
 		w.Resize(fyne.NewSize(width, w.Content().MinSize().Height))
 		w.SetFixedSize(true)
 	})
+}
+
+func (h *HandheldComputer) readSys(off int) byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sys[off]
+}
+
+func (h *HandheldComputer) writeSys(off int, v byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sys[off] = v
+	h.lastAct = time.Now() // un réglage compte comme une activité : le décompte repart
+}
+
+// resetSys : BASIC "RESET"
+func (h *HandheldComputer) resetSys() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sys = defaultSys()
+	h.lastAct = time.Now()
+}
+
+// keyActivity : appelée à chaque touche (écran ou clavier physique)
+func (h *HandheldComputer) keyActivity() {
+	h.mu.Lock()
+	h.lastAct = time.Now()
+	beep := h.sys[sysKbdBeep] != 0
+	h.mu.Unlock()
+	if beep {
+		go playBeep(kbdBeepFreq, kbdBeepMs) // ne bloque pas l'interface
+	}
+}
+
+// startAutoOff : surveille l'inactivité (appelée une fois par main)
+func (h *HandheldComputer) startAutoOff() {
+	h.mu.Lock()
+	h.lastAct = time.Now()
+	h.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			h.mu.Lock()
+			secs := int(h.sys[sysAutoLo]) | int(h.sys[sysAutoHi])<<8
+			due := h.sys[sysAutoOff] != 0 && secs > 0 &&
+				!h.busy && h.inCh == nil && // jamais pendant un programme ou un INPUT
+				time.Since(h.lastAct) >= time.Duration(secs)*time.Second
+			h.mu.Unlock()
+			if due {
+				h.PowerOff()
+				return
+			}
+		}
+	}()
 }

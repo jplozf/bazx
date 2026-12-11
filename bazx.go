@@ -68,6 +68,7 @@ func main() {
 
 	hc.initDisplay()
 	hc.restoreMemory()	
+	hc.startAutoOff()
 
 	// Physical keyboard: same path as the on-screen keys
 	w.Canvas().SetOnTypedRune(func(r rune) {
