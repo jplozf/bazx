@@ -77,7 +77,7 @@ var shiftMap = map[string]string{
 }
 
 // SHIFT + flèche = fonctions d'édition
-var shiftArrow = map[string]string{"▲": "PGUP", "▼": "PGDN", "◄": "HOME", "►": "END"}
+var shiftArrow = map[string]string{"▲": "PGUP", "▼": "PGDN", "◄": "CLR", "►": "END"}
 
 // Touches du haut : texte inséré sans SHIFT (à redéfinir ici)
 var defaultFKeys = [6]string{"PRINT ", "INPUT ", "GOTO ", "IF ", "THEN ", "LIST_"}
