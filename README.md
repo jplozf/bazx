@@ -87,7 +87,7 @@ All typed text is upper case, except when `SHIFT` is active on the virtual keybo
 | `EXE` | validate the line | `RUN` |
 | `SPACE` | space | `BRK` (stop) |
 | `$` | `$` | `OFF` (quit) |
-| `▲` `▼` `◄` `►` | command history / cursor | `PGUP` `PGDN` `HOME` `END` |
+| `▲` `▼` `◄` `►` | command history / cursor | `PGUP` `PGDN` `CLR` (backspace) `END` |
 
 `SHIFT` applies to the next key only and the labels of the keys change on screen while it is active. Digits and `.` have no secondary function.
 
@@ -128,6 +128,7 @@ RUN
 | `LIST [a][-][b]` | list the program, e.g. `LIST 10-50`; pauses with `-MORE-` every 4 lines |
 | `NEW` | erase the program and the variables |
 | `CLEAR` | clear the variables only |
+| `EDIT n` | put line *n* (or the line holding a label) on the input line to modify it; `EXE` stores the result |
 | `AUTO [start][,step]` | automatic line numbering (default `10,10`); `Esc` / `BRK` or an unnumbered line ends it |
 | `SAVE "NAME"` / `LOAD "NAME"` | save / load a program (`~/.bazx/programs/NAME.BAS`) |
 | `FILES` or `CAT` | list the saved programs |
@@ -151,6 +152,7 @@ RUN
 | `DATA ...` / `READ var...` / `RESTORE` | inline data |
 | `END` / `STOP` | end the program / stop with a message |
 | `CLS` | clear the screen |
+| `AT x,y` | the next `PRINT` is written at column *x*, row *y* (0-based) without scrolling the screen |
 | `PAUSE list` | like `PRINT`, then waits about 0.85 s |
 | `DELAY n` | wait *n* fiftieths of a second |
 | `BEEP freq,ms` | play a tone (20–20000 Hz, 0–5000 ms) |
@@ -184,9 +186,31 @@ True is `-1` and false is `0`; `AND`, `OR` and `NOT` are bitwise. `+` also conca
 |---|---|
 | Numeric | `ABS INT FRAC SGN SQR SIN COS TAN ATN ASIN` (`ASN`) `ACOS` (`ACS`) `EXP LN LOG` (base 10) `RND PI TIMER` |
 | Strings | `LEN ASC VAL CHR$ STR$ LEFT$ RIGHT$ MID$` |
-| System | `TIME$` `DATE$` `VERSION$` `PEEK(addr)` `ANS` |
+| System | `TIME$` `DATE$` `VERSION$` `INKEY$` `PEEK(addr)` `ANS` |
 
-`PI`, `RND`, `TIMER`, `TIME$`, `DATE$`, `VERSION$` and `ANS` are written without parentheses. Angles are in radians.
+`PI`, `RND`, `TIMER`, `TIME$`, `DATE$`, `VERSION$`, `INKEY$` and `ANS` are written without parentheses. Angles are in radians.
+
+### Reading the keyboard: `INKEY$`
+
+`INKEY$` returns the next key pressed while a program is running, or an empty string if no key is waiting. It never blocks. Keys pressed during a run are queued (up to 32) instead of being typed on the input line.
+
+| Key | Value |
+|---|---|
+| letters, digits, symbols | the character (upper case, lower case with `SHIFT`) |
+| `Enter` / `EXE` | 13 |
+| `Backspace` / `CLR` | 8 |
+| `Delete` | 127 |
+| `◄` `►` `▲` `▼` | 28 29 30 31 |
+| `F1` … `F6` | 129 … 134 (with `SHIFT`: `!` `"` `#` `$` `%` `&`) |
+
+```basic
+10 PRINT "PRESS A KEY (Q TO QUIT)"
+20 K$=INKEY$
+30 IF K$="" THEN 20
+40 IF K$="Q" THEN END
+50 PRINT K$;" ";ASC(K$)
+60 GOTO 20
+```
 
 ### `PRINT USING`
 

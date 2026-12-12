@@ -64,6 +64,9 @@ func main() {
 	hc.interpreter.SetVersionFunc(func() string {
 		return "v" + version.GetBuildInfo()
 	})
+	hc.interpreter.SetKeyFunc(hc.popKey)
+	hc.interpreter.SetAtFunc(hc.PutText)
+	hc.interpreter.SetEditFunc(hc.SetInput)
 	hc.mapMemory()
 
 	hc.initDisplay()

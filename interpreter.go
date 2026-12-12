@@ -93,6 +93,11 @@ type Interpreter struct {
 	beepFunc  func(freq, ms float64)             // BEEP (blocking)
 	offFunc   func()                             // OFF (quit the application)
 	versionFunc func() string // VERSION$
+	keyFunc    func() string // INKEY$ : next key from the keyboard buffer ("" if none)
+	editFunc   func(text string) bool // EDIT : put a line on the input line
+	atFunc     func(x, y int, text string) // AT : write text at a screen position
+	atX, atY   int                         // position set by AT
+	atSet      bool                        // the next PRINT goes to (atX, atY)
 	autoOn     atomic.Bool // AUTO line numbering active
 	autoNext   int
 	autoStep   int
@@ -137,6 +142,9 @@ func (bi *Interpreter) SetClearFunc(f func())                      { bi.clearFun
 func (bi *Interpreter) SetBeepFunc(f func(freq, ms float64))       { bi.beepFunc = f }
 func (bi *Interpreter) SetOffFunc(f func())                        { bi.offFunc = f }
 func (bi *Interpreter) SetVersionFunc(f func() string) { bi.versionFunc = f }
+func (bi *Interpreter) SetKeyFunc(f func() string) { bi.keyFunc = f }
+func (bi *Interpreter) SetAtFunc(f func(x, y int, text string)) { bi.atFunc = f }
+func (bi *Interpreter) SetEditFunc(f func(text string) bool) { bi.editFunc = f }
 func (bi *Interpreter) SetDefKeyFunc(f func(n int, text string, restore bool)) { bi.defKeyFunc = f }
 
 // Break may be called from another goroutine (BRK key)
@@ -311,9 +319,14 @@ func (bi *Interpreter) newline() {
 }
 
 func (bi *Interpreter) flush() {
-	if bi.out != "" {
-		bi.newline()
+	if bi.out == "" {
+		return
 	}
+	if bi.atSet {
+		bi.putAt()
+		return
+	}
+	bi.newline()
 }
 
 func (bi *Interpreter) col() int { return len([]rune(bi.out)) }
@@ -430,6 +443,10 @@ func (bi *Interpreter) exec(stmt string) {
 		}
 		bi.write(formatNum(bi.lastAns()))
 		bi.newline()
+	case "EDIT":
+		bi.doEdit(rest)
+	case "AT":
+		bi.doAt(rest)
 	case "RESET":
 		for _, f := range bi.resetHooks {
 			f()
@@ -454,12 +471,10 @@ func (bi *Interpreter) exec(stmt string) {
 		bi.rng = rand.New(rand.NewSource(seed))
 	case "HELP":
 		for _, l := range []string{
-			"RUN LIST NEW AUTO SAVE LOAD FILES CAT",
-			"PRINT INPUT LET IF/THEN/ELSE",
-			"GOTO GOSUB RETURN FOR NEXT",
-			"DIM READ DATA RESTORE REM",
-			"CLS BEEP DEFKEY PAUSE DELAY END STOP",
-			"RANDOMIZE OFF PEEK POKE RESET ANS",
+			"RUN LIST NEW AUTO EDIT SAVE LOAD FILES CAT PRINT INPUT LET IF/THEN/ELSE",
+			"ASC AT CHR$ RIGHT$ LEFT$ MID$ INKEY$ LEN VAL TIME$ DATE$ VERSION$",
+			"GOTO GOSUB RETURN FOR NEXT DIM READ DATA RESTORE REM",
+			"CLS BEEP DEFKEY PAUSE DELAY END STOP RANDOMIZE OFF PEEK POKE RESET ANS",
 		} {
 			bi.printFunc(l)
 		}
@@ -470,6 +485,7 @@ func (bi *Interpreter) exec(stmt string) {
 
 // resetState = what RUN / NEW / CLEAR do to the machine state
 func (bi *Interpreter) resetState() {
+	bi.atSet = false
 	bi.vars = make(map[string]Value)
 	bi.arrays = make(map[string]*array)
 	bi.forStack = nil
@@ -541,9 +557,7 @@ func (bi *Interpreter) doPrint(rest string) {
 			bi.write(formatValue(v))
 		}
 	}
-	if newline {
-		bi.newline()
-	}
+	bi.endPrint(newline)
 }
 
 func (bi *Interpreter) doInput(rest string) {
@@ -1302,7 +1316,7 @@ var funcNames = map[string]bool{
 	"SQR": true, "SIN": true, "COS": true, "TAN": true, "ATN": true, "EXP": true,
 	"LOG": true, "LEN": true, "ASC": true, "VAL": true, "CHR$": true, "STR$": true,
 	"LEFT$": true, "RIGHT$": true, "MID$": true,
-	"TIME$": true, "DATE$": true, "VERSION$": true, "PEEK": true, "ANS": true, "FRAC": true, "ASIN": true, "ASN": true,
+	"TIME$": true, "DATE$": true, "VERSION$": true, "PEEK": true, "ANS": true, "INKEY$": true, "FRAC": true, "ASIN": true, "ASN": true,
 	"ACOS": true, "ACS": true, "LN": true,
 }
 
@@ -1399,6 +1413,16 @@ func (bi *Interpreter) callFunc(name string, a []Value) Value {
 	case "ANS":
 		argc(0)
 		return numV(bi.lastAns())
+	case "INKEY$":
+		argc(0)
+		if bi.keyFunc == nil {
+			return strV("")
+		}
+		k := bi.keyFunc()
+		if k == "" {
+			time.Sleep(time.Millisecond) // polling loops must not burn a whole CPU core
+		}
+		return strV(k)
 	case "PEEK":
 		argc(1)
 		return numV(float64(bi.peek(int(n(0)))))
@@ -1630,7 +1654,7 @@ func parseDataItems(rest string) []Value {
 // *********************************************************************************
 // Functions that may be written without parentheses
 // *********************************************************************************
-var noParenFuncs = map[string]bool{"PI": true, "RND": true, "TIMER": true, "TIME$": true, "DATE$": true, "VERSION$": true, "ANS": true}
+var noParenFuncs = map[string]bool{"PI": true, "RND": true, "TIMER": true, "TIME$": true, "DATE$": true, "VERSION$": true, "ANS": true, "INKEY$": true}
 
 // *********************************************************************************
 // PRINT USING "format"; value [; value ...]
@@ -1670,9 +1694,7 @@ func (bi *Interpreter) doPrintUsing(p *parser) {
 	if n := len(vals); n > 0 {
 		bi.setAns(vals[n-1])
 	}
-	if newline {
-		bi.newline()
-	}
+	bi.endPrint(newline)
 }
 
 func startsNumField(r []rune, i int) bool {
@@ -1835,7 +1857,7 @@ var reservedWords = map[string]bool{
 	"STOP": true, "DIM": true, "READ": true, "RESTORE": true, "CLS": true, "RUN": true,
 	"LIST": true, "NEW": true, "CLR": true, "CLEAR": true, "SAVE": true, "LOAD": true,
 	"FILES": true, "CAT": true, "PAUSE": true, "DELAY": true, "BEEP": true, "DEFKEY": true,
-	"OFF": true, "RANDOMIZE": true, "HELP": true, "AUTO": true, "POKE": true, "RESET": true,
+	"OFF": true, "RANDOMIZE": true, "HELP": true, "AUTO": true, "POKE": true, "RESET": true, "AT": true, "EDIT": true,
 	"TO": true, "STEP": true, "THEN": true, "ELSE": true, "AND": true, "OR": true,
 	"NOT": true, "MOD": true, "USING": true, "TAB": true,
 }
@@ -2102,3 +2124,69 @@ func (bi *Interpreter) WriteAns(off int, b byte) {
 }
 
 func (bi *Interpreter) ResetAns() { bi.ansBits.Store(0) }
+
+// *********************************************************************************
+// AT x,y : the next PRINT is written at column x, row y (0-based) instead of
+// scrolling the screen. A trailing ";" keeps the position for the next PRINT.
+// *********************************************************************************
+func (bi *Interpreter) doAt(rest string) {
+	p := newParser(bi, rest)
+	x := int(numOf(p.parseExpr()))
+	if !p.accept(',') {
+		fail("SYNTAX ERROR")
+	}
+	y := int(numOf(p.parseExpr()))
+	p.expectEnd()
+	if x < 0 || x >= displayCols || y < 0 || y >= displayRows {
+		fail("BAD ARGUMENT")
+	}
+	bi.flush() // finish any pending line first
+	bi.atX, bi.atY, bi.atSet = x, y, true
+}
+
+// endPrint finishes a PRINT: normal newline, or positioned output after AT
+func (bi *Interpreter) endPrint(newline bool) {
+	if bi.atSet {
+		if newline {
+			bi.putAt()
+		}
+		return
+	}
+	if newline {
+		bi.newline()
+	}
+}
+
+func (bi *Interpreter) putAt() {
+	if bi.atFunc != nil {
+		bi.atFunc(bi.atX, bi.atY, bi.out)
+	} else {
+		bi.printFunc(bi.out)
+	}
+	bi.out = ""
+	bi.atSet = false
+}
+
+// *********************************************************************************
+// EDIT n (or EDIT label) : puts line n on the input line so it can be modified;
+// EXE then stores the modified line.
+// *********************************************************************************
+func (bi *Interpreter) doEdit(rest string) {
+	t := strings.TrimSpace(rest)
+	var n int
+	if pos, ok := bi.labels[t]; ok && isLabelName(t) {
+		n = bi.prog[pos.li].num // the line holding the label
+	} else {
+		n = int(bi.evalNum(t))
+	}
+	body, ok := bi.lines[n]
+	if !ok {
+		fail(fmt.Sprintf("NO LINE %d", n))
+	}
+	if bi.editFunc == nil {
+		fail("NO EDITOR")
+	}
+	if !bi.editFunc(fmt.Sprintf("%d %s", n, body)) {
+		fail("LINE TOO LONG")
+	}
+}

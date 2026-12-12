@@ -189,15 +189,20 @@ func (h *HandheldComputer) peekScreen(off int) byte {
 	return ' '
 }
 
-// pokeScreen : écrit le caractère de code v à la position off
+// pokeScreen : octet à la position off (zone mémoire de l'écran)
 func (h *HandheldComputer) pokeScreen(off int, v byte) {
-	r, c := off/displayCols, off%displayCols
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.pokeCellLocked(off, rune(v))
+	h.refreshLocked()
+}
 
+// pokeCellLocked : écrit un caractère à la position off (h.mu tenu, sans redessin)
+func (h *HandheldComputer) pokeCellLocked(off int, v rune) {
+	r, c := off/displayCols, off%displayCols
 	if r < displayRows-1 { // lignes de sortie : modifie l'historique
 		idx := len(h.history) - h.scroll - (displayRows - 1) + r
-		if idx < 0 { // lignes vides au-dessus de la plus ancienne : on les crée
+		if idx < 0 {
 			h.history = append(make([]string, -idx), h.history...)
 			idx = 0
 		}
@@ -208,22 +213,37 @@ func (h *HandheldComputer) pokeScreen(off int, v byte) {
 		for len(line) <= c {
 			line = append(line, ' ')
 		}
-		line[c] = rune(v)
+		line[c] = v
 		h.history[idx] = string(line)
-	} else { // ligne de saisie : modifie le texte en cours de saisie (pas le prompt)
-		_, start, promptLen := h.inputViewLocked()
-		if i := start + c - promptLen; i >= 0 {
-			if v == ' ' && i >= len(h.input) {
-				return
-			}
-			for len(h.input) <= i {
-				if len(h.input) >= maxInputLen {
-					return
-				}
-				h.input = append(h.input, ' ')
-			}
-			h.input[i] = rune(v)
+		return
+	}
+	// ligne de saisie : modifie le texte en cours de frappe (pas le prompt)
+	_, start, promptLen := h.inputViewLocked()
+	i := start + c - promptLen
+	if i < 0 {
+		return
+	}
+	if v == ' ' && i >= len(h.input) {
+		return
+	}
+	for len(h.input) <= i {
+		if len(h.input) >= maxInputLen {
+			return
 		}
+		h.input = append(h.input, ' ')
+	}
+	h.input[i] = v
+}
+
+// PutText : BASIC "AT x,y" suivi d'un PRINT
+func (h *HandheldComputer) PutText(x, y int, text string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, r := range []rune(text) {
+		if x+i >= displayCols {
+			break // le texte est coupé en fin de ligne, sans retour à la ligne
+		}
+		h.pokeCellLocked(y*displayCols+x+i, r)
 	}
 	h.refreshLocked()
 }
@@ -323,6 +343,7 @@ type HandheldComputer struct {
 	noRefresh bool // suspend les redessins pendant la restauration de la mémoire
 	sys     [4]byte   // KBD_BEEP_FLAG, AUTO_OFF_FLAG, AUTO_OFF_LO, AUTO_OFF_HI
 	lastAct time.Time // dernière activité (touche ou fin de commande)
+	keyBuf []string // touches en attente pour INKEY$ (32 au maximum)
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -552,6 +573,19 @@ func (h *HandheldComputer) handleInput(key string) {
 			h.shift = false
 		}
 	}
+	// un programme tourne (hors INPUT) : les touches alimentent INKEY$
+	if h.busy && h.inCh == nil {
+		switch key {
+		case "SHIFT", "PGUP", "PGDN", "HOME", "END":
+			// traitées normalement plus bas
+		default:
+			if s := h.inkeyLocked(key); s != "" {
+				h.pushKeyLocked(s)
+			}
+			h.refreshLocked()
+			return
+		}
+	}
 	switch key {
 	case "CLR": // backspace
 		if h.cursor > 0 {
@@ -717,8 +751,9 @@ func (h *HandheldComputer) handleEXE() {
 		ch <- inputResult{text: text}
 		return
 	}
-	// 2) a program is running: keep what is typed
+	// 2) un programme tourne : EXE alimente INKEY$ (code 13)
 	if h.busy {
+		h.pushKeyLocked("\r")
 		h.mu.Unlock()
 		return
 	}
@@ -740,6 +775,7 @@ func (h *HandheldComputer) command(text string) {
 		return
 	}
 	h.busy = true
+	h.keyBuf = nil
 	h.pushLocked(defaultPrompt + text)
 	if n := len(h.cmdHist); n == 0 || h.cmdHist[n-1] != text {
 		h.cmdHist = append(h.cmdHist, text)
@@ -1058,4 +1094,77 @@ func (h *HandheldComputer) startAutoOff() {
 			}
 		}
 	}()
+}
+
+// pushKeyLocked met une touche dans le tampon d'INKEY$ (h.mu tenu)
+func (h *HandheldComputer) pushKeyLocked(s string) {
+	if len(h.keyBuf) < 32 {
+		h.keyBuf = append(h.keyBuf, s)
+	}
+}
+
+// popKey : appelée par INKEY$, renvoie la plus ancienne touche ou ""
+func (h *HandheldComputer) popKey() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.keyBuf) == 0 {
+		return ""
+	}
+	s := h.keyBuf[0]
+	h.keyBuf = h.keyBuf[1:]
+	return s
+}
+
+// inkeyLocked : texte renvoyé par INKEY$ pour une touche (gère SHIFT)
+func (h *HandheldComputer) inkeyLocked(key string) string {
+	switch key {
+	case "EXE":
+		return "\r"
+	case "CLR":
+		return "\b"
+	case "DEL":
+		return "\x7f"
+	case "◄":
+		return "\x1c"
+	case "►":
+		return "\x1d"
+	case "▲":
+		return "\x1e"
+	case "▼":
+		return "\x1f"
+	case "SPACE":
+		key = " "
+	case "F1", "F2", "F3", "F4", "F5", "F6":
+		if h.shift {
+			h.shift = false
+			return shiftMap[key] // ! " # $ % &
+		}
+		return string(rune(128 + int(key[1]-'0'))) // F1 = 129 ... F6 = 134
+	}
+	if utf8.RuneCountInString(key) != 1 {
+		return "" // SHIFT, MODE, RUN... : pas de caractère
+	}
+	if h.shift {
+		h.shift = false
+		if m, ok := shiftMap[key]; ok {
+			return m
+		}
+		return strings.ToLower(key)
+	}
+	return strings.ToUpper(key)
+}
+
+// SetInput : BASIC "EDIT n" -> place le texte sur la ligne de saisie, curseur à la fin.
+// Renvoie false si la ligne est trop longue pour la ligne de saisie.
+func (h *HandheldComputer) SetInput(text string) bool {
+	rs := []rune(text)
+	if len(rs) > maxInputLen {
+		return false
+	}
+	h.mu.Lock()
+	h.input, h.cursor = rs, len(rs)
+	h.scroll = 0
+	h.refreshLocked()
+	h.mu.Unlock()
+	return true
 }
