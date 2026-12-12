@@ -148,7 +148,7 @@ RUN
 | `IF cond THEN line\|statement [ELSE line\|statement]` | conditional (`IF cond GOTO n` also works) |
 | `GOTO target` / `GOSUB target` / `RETURN` | jumps and subroutines; a target is a line number, a numeric expression or a label |
 | `FOR v=a TO b [STEP s]` / `NEXT [v[,v]]` | loops |
-| `DIM A(n[,m])` | dimension arrays (up to 3 dimensions; undeclared arrays default to 0–10) |
+| `DIM A(n[,m])` | dimension arrays (up to 3 dimensions; an undeclared array is created with indices 0–10 on its first assignment, but reading one that does not exist gives `?UNDEFINED ARRAY`) |
 | `DATA ...` / `READ var...` / `RESTORE` | inline data |
 | `END` / `STOP` | end the program / stop with a message |
 | `CLS` | clear the screen |
@@ -231,7 +231,7 @@ A number that does not fit its field is preceded by `%`.
 
 ### Errors
 
-Errors are short and include the line number when a program is running, e.g. `?TYPE MISMATCH IN 120`. Typical messages: `SYNTAX ERROR`, `TYPE MISMATCH`, `DIV BY ZERO`, `BAD ARGUMENT`, `BAD SUBSCRIPT`, `NO LINE n`, `NO LABEL x`, `OUT OF DATA`, `NEXT W/O FOR`, `RETURN W/O GOSUB`, `BAD ADDRESS`, `BREAK`.
+Errors are short and include the line number when a program is running, e.g. `?TYPE MISMATCH IN 120`. Typical messages: `SYNTAX ERROR`, `TYPE MISMATCH`, `DIV BY ZERO`, `BAD ARGUMENT`, `BAD SUBSCRIPT`, `UNDEFINED ARRAY`, `NO LINE n`, `NO LABEL x`, `OUT OF DATA`, `NEXT W/O FOR`, `RETURN W/O GOSUB`, `BAD ADDRESS`, `BREAK`.
 
 ---
 

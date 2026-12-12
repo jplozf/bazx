@@ -38,6 +38,7 @@ func defaultProgramDir() string {
 	return "programs"
 }
 
+
 // *********************************************************************************
 // TYPES
 // *********************************************************************************
@@ -1303,7 +1304,11 @@ func (p *parser) parseIdent() Value {
 		return p.bi.callFunc(name, args)
 	}
 	if p.peek() == '(' {
-		return *p.bi.elem(name, p.parseIndexList())
+		idx := p.parseIndexList()
+		if _, ok := p.bi.arrays[name]; !ok { // reading an array that was never created
+			fail("UNDEFINED ARRAY")
+		}
+		return *p.bi.elem(name, idx)
 	}
 	return p.bi.getVar(name)
 }
