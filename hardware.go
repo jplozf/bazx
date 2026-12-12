@@ -344,6 +344,8 @@ type HandheldComputer struct {
 	sys     [4]byte   // KBD_BEEP_FLAG, AUTO_OFF_FLAG, AUTO_OFF_LO, AUTO_OFF_HI
 	lastAct time.Time // dernière activité (touche ou fin de commande)
 	keyBuf []string // touches en attente pour INKEY$ (32 au maximum)
+	running bool // programme ou commande long en cours : affiche l'indicateur X
+	runID   int  // identifie la commande en cours (pour le minuteur de l'indicateur)
 }
 
 // Marge supplémentaire en pixels : à ajuster si le texte est coupé à droite
@@ -448,6 +450,9 @@ func (h *HandheldComputer) refreshLocked() {
 	cells := makeCells(string(full[start:]), cpos-start)
 	if h.shift {
 		cells[displayCols-1] = widget.TextGridCell{Rune: 'S', Style: cursorStyle}
+	}
+	if h.running {
+		cells[displayCols-2] = widget.TextGridCell{Rune: 'X', Style: cursorStyle}
 	}
 	rows[outRows] = widget.TextGridRow{Cells: cells}
 
@@ -776,6 +781,8 @@ func (h *HandheldComputer) command(text string) {
 	}
 	h.busy = true
 	h.keyBuf = nil
+	h.runID++
+	id := h.runID
 	h.pushLocked(defaultPrompt + text)
 	if n := len(h.cmdHist); n == 0 || h.cmdHist[n-1] != text {
 		h.cmdHist = append(h.cmdHist, text)
@@ -787,17 +794,28 @@ func (h *HandheldComputer) command(text string) {
 	h.refreshLocked()
 	h.mu.Unlock()
 
+	// l'indicateur X n'apparaît que si la commande dure plus de 150 ms
+	time.AfterFunc(150*time.Millisecond, func() {
+		h.mu.Lock()
+		if h.busy && h.runID == id {
+			h.running = true
+			h.refreshLocked()
+		}
+		h.mu.Unlock()
+	})
+
 	go func() {
 		h.interpreter.ProcessLine(text)
 		prefix, auto := h.interpreter.AutoPrefix()
-	
+
 		h.mu.Lock()
 		h.busy = false
-		if auto && len(h.input) == 0 { // ne touche pas à ce que tu as déjà tapé
+		h.running = false
+		h.lastAct = time.Now()
+		if auto && len(h.input) == 0 {
 			h.input = []rune(prefix)
 			h.cursor = len(h.input)
 		}
-		h.lastAct = time.Now() // le décompte d'inactivité repart à la fin d'un programme
 		h.refreshLocked()
 		h.mu.Unlock()
 	}()

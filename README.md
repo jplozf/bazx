@@ -66,6 +66,8 @@ The LCD shows **80 columns × 5 rows**:
 - rows 1–4: program and command output (scrollable)
 - row 5: the prompt `>` and the line being typed; it scrolls horizontally for lines longer than the screen (up to 128 characters)
 
+Two indicators appear in reverse video at the right end of the input row: **`S`** while `SHIFT` is active, and **`X`** while a program (or any command lasting more than about 150 ms) is running.
+
 All typed text is upper case, except when `SHIFT` is active on the virtual keyboard (lower-case letters, useful inside quoted strings).
 
 ### Virtual keyboard
